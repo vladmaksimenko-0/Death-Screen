@@ -39,6 +39,20 @@ local fadeInPtr    = im.FloatPtr(0.12)    -- seconds to snap to black
 local fadeOutPtr   = im.FloatPtr(0.9)     -- seconds to fade back in
 local thresholdPtr = im.FloatPtr(90000)   -- windowed crash damage needed to trigger ("hardcore" gate)
 local minSpeedPtr  = im.FloatPtr(5.0)     -- km/h floor (ignores fire/parked damage, slow crushes)
+-- "Sudden stop": how much speed the car loses in a split second -- what actually hurts
+-- people in a crash. Crash damage alone depends on the car (a heavy truck racks up big
+-- damage from a slow bump, a light car can take a deadly hit and register less), so the
+-- death screen can also require a real, sudden stop. Same feel in every car.
+-- Functions (update/reset) are attached further down, next to the detector.
+local STOP = {
+    on   = im.BoolPtr(true),     -- require a sudden stop for the death screen
+    kmh  = im.FloatPtr(25.0),    -- speed that must be lost within `dt` seconds (km/h)
+    dt   = 0.15,                 -- "split second": how far back we compare velocities
+    N    = 64,                   -- velocity samples kept (covers `dt` even at ~400 fps)
+    i = 0, n = 0, t = {}, x = {}, y = {}, z = {},   -- ring buffer of recent velocities
+    peak = 0, peakT = 0,         -- biggest stop in the current crash window (held WINDOW_SEC)
+    best = 0,                    -- biggest stop since the last reset (tuning readout)
+}
 -- Pass-out (upside-down) settings grouped in a table (keeps the file under LuaJIT's
 -- 200-locals-per-chunk cap; same reason as the SM slow-mo table).
 local PASSOUT = {
@@ -97,6 +111,18 @@ local soundFadePtr    = im.BoolPtr(false) -- fade the sting out near its end ins
 local soundFadeDurPtr = im.FloatPtr(1.0)  -- fade-out length (seconds)
 local soundEventBuf   = ffi.new("char[?]", EVENT_CAP)
 PASSOUT.soundBuf      = ffi.new("char[?]", EVENT_CAP)   -- optional separate sound for a pass-out (blank = reuse the main death sound)
+-- Sound playback state + the sound-file picker (a table: the file is at LuaJIT's
+-- 200-locals cap). Functions (list/resolve/pick) are attached further down.
+local SND = {
+    id = nil,        -- SFX source id of a playOnce sting (built-in sound events)
+    ic = nil,        -- intercom channel id of a custom FILE sting (how files play on 0.40)
+    fadeT = 0,       -- >0: seconds until we start the end-of-sound fade
+    fadeAmt = 0,     -- how long that fade lasts
+    files = {},      -- sound files found in the folder (refreshed when a picker opens)
+    opened = {},     -- picker label -> true while that dropdown is open
+    ok = {},         -- filename -> found in the folder? (cache for the "not found" warning)
+    EXTS = { "ogg", "wav", "mp3", "flac" },
+}
 local vignettePtr     = im.BoolPtr(false) -- tinted edge vignette instead of flat black
 local vignetteAfterPtr= im.BoolPtr(true)  -- true = vignette appears once the screen is black
 local vigFadeInPtr    = im.BoolPtr(true)  -- fade the vignette in (vs snap on)
@@ -341,6 +367,8 @@ local function saveSettings2(t)
     t.hideUiApps    = UIAPPS.hide[0]
     t.forceCefUi    = UIAPPS.forceCef[0]
     t.noticeSeen    = noticeSeen
+    t.stopOn        = STOP.on[0]
+    t.stopKmh       = STOP.kmh[0]
 end
 
 local function buildSettings()
@@ -475,6 +503,8 @@ local function loadSettings2(s)
     if s.hideUiApps ~= nil then UIAPPS.hide[0] = (s.hideUiApps == true) end
     if s.forceCefUi ~= nil then UIAPPS.forceCef[0] = (s.forceCefUi == true) end
     if s.noticeSeen ~= nil then noticeSeen     = (s.noticeSeen == true) end
+    if s.stopOn     ~= nil then STOP.on[0]     = (s.stopOn == true) end
+    if s.stopKmh    ~= nil then STOP.kmh[0]    = math.max(5.0, math.min(150.0, tonumber(s.stopKmh) or 25.0)) end
     -- one-time migration: presets used to live in settings.json; move each to its own file
     -- in Presets/, then re-save settings.json (buildSettings no longer includes them, so the
     -- old `presets` key is dropped). Guarded on fileExists so it never clobbers a newer file.
@@ -877,8 +907,10 @@ local OVERLAY_JS = [==[
 })();
 ]==]
 
-local function installUI()
-    if uiInstalled then return end
+-- force = send it even though we think it's already in. The game's UI page can be
+-- reloaded under us, which wipes the overlay; the JS is a no-op if it's still there.
+local function installUI(force)
+    if uiInstalled and not force then return end
     pcall(function()
         if be and be.executeJS then
             be:executeJS(OVERLAY_JS)
@@ -946,17 +978,20 @@ local dmgVigWasOn = false  -- so we clear the effect once when it's turned off
 -- touch 'Gui'/'Ui' or 'Master' (the parent) -- our death sound is an 'AudioGui'
 -- playOnce, and muting Master would kill it too, so we mute the children.
 --
--- 'Other' is special: a loose custom audio FILE (the "use your own .ogg" path)
--- STREAMS through AudioChannelOther, so muting Other silences the player's own
--- death sound -- the exact "custom sounds get cut" bug. The game's own comics.lua
--- keeps Gui + Master + Other unmuted for the same reason. So we mute Other only
--- when NO loose custom file is playing (kills the post-crash hazard-blinker tick
--- etc.), and skip it when a custom file IS the death sound so it can be heard.
+-- 'Other' and 'Intercom' are special: the player's own sound FILE plays through the
+-- Intercom (see playDeathSound), so muting it would silence that death sound -- the
+-- exact "custom sounds get cut" bug. Other is left on with it (files streamed through
+-- Other before 0.40; a cut that mutes Other too hasn't been tried with the intercom).
+-- So we mute them only when NO custom file is the sound (kills the post-crash
+-- hazard-blinker tick etc.), and skip them when a custom file IS the sound.
+-- These are exactly the channels the game's own volume settings use.
+-- No 'AudioChannelEffects': it isn't a volume channel (the game logs "channel not
+-- found" for it every frame of the audio fade-back).
 local MUTE_CHANNELS = {
     "AudioChannelPower", "AudioChannelForcedInduction", "AudioChannelTransmission",
     "AudioChannelSuspension", "AudioChannelSurface", "AudioChannelCollision",
     "AudioChannelAero", "AudioChannelEnvironment", "AudioChannelMusic",
-    "AudioChannelOther", "AudioChannelEffects", "AudioChannelIntercom", "AudioChannelLfe",
+    "AudioChannelOther", "AudioChannelIntercom", "AudioChannelLfe",
 }
 local soundCutActive = false
 local savedVolumes = {}
@@ -965,13 +1000,13 @@ local function muteGame(soundEv)
     pcall(function()
         if Engine and Engine.Audio then
             savedVolumes = {}
-            -- keep AudioChannelOther alive when the sound about to play is a loose custom
-            -- FILE (not an "event:" FMOD event), since those stream through Other. The
-            -- caller passes the exact sound (main death sound, or the pass-out one).
+            -- keep Other + Intercom alive when the sound about to play is the player's
+            -- own FILE (not an "event:" FMOD event), since files play through those.
+            -- The caller passes the exact sound (main death sound, or the pass-out one).
             local ev = soundEv or (soundPtr[0] and ffi.string(soundEventBuf) or "")
-            local keepOther = ev ~= "" and ev:sub(1, 6) ~= "event:"
+            local keepFile = ev ~= "" and ev:sub(1, 6) ~= "event:"
             for _, ch in ipairs(MUTE_CHANNELS) do
-                if not (keepOther and ch == "AudioChannelOther") then
+                if not (keepFile and (ch == "AudioChannelOther" or ch == "AudioChannelIntercom")) then
                     savedVolumes[ch] = Engine.Audio.getChannelVolume(ch, false)
                     Engine.Audio.setChannelVolume(ch, 0.0)
                 end
@@ -1128,37 +1163,112 @@ local function renderBlur()
     end)
 end
 
--- The GE-played sound (custom file / UI event) returns an SFX source; we keep
--- its id so we can cut it short -- e.g. when the player resets mid-playback.
-local currentSoundId = nil
-local soundFadeTimer = 0    -- >0: seconds until we start the end-of-sound fade
-local soundFadeAmount = 0   -- how long that fade lasts
 local soundBackTimer = 0    -- >0: seconds until game audio returns while still black (senses-before-vision)
 local soundBackFadeTimer = 0 -- >0: seconds left in the swell-back-in of the game audio
 local soundBackFadeDur = 0   -- total length of that swell (for the progress ratio)
+-- Cut a playing sting short (e.g. the player resets mid-playback). A built-in event
+-- sting is an SFX source (SND.id); a custom file plays on the intercom (SND.ic).
 local function stopDeathSound()
-    soundFadeTimer = 0
-    if not currentSoundId then return end
+    SND.fadeT = 0
+    if SND.ic then
+        local ch = SND.ic
+        SND.ic = nil
+        pcall(function() Engine.Audio.intercomStopPacenote(ch) end)
+    end
+    if not SND.id then return end
     pcall(function()
-        local snd = scenetree.findObjectById(currentSoundId)
+        local snd = scenetree.findObjectById(SND.id)
         if snd then snd:stop(0.05) end   -- tiny fade to avoid a click
     end)
-    currentSoundId = nil
+    SND.id = nil
 end
 
--- Death sting. The "Sound event" field accepts three things:
---   1. A custom audio FILE ("/settings/DeathScreen/mysound.ogg", .ogg/.wav) ->
---      played 2D via Engine.Audio.playOnce('AudioGui', ...). This is the way to
---      use your OWN sound. It STREAMS through AudioChannelOther, so it survives
---      "Cut game sound" only because muteGame() deliberately leaves Other unmuted
---      when the death sound is a loose file (see the MUTE_CHANNELS note).
---   2. A UI FMOD event ("event:>UI>...") -> same GE path, routes through the Gui
---      channel (never muted), so it survives the cut regardless.
---   3. Any other FMOD event ("event:>Vehicle>Failures>engine_explode",
---      "event:>Destruction>...") is a spatial VEHICLE sound -> the game plays it
---      inside the vehicle's Lua via sounds.playSoundOnceFollowNode; GE playOnce
---      does nothing for these. We route it to the vehicle's reference node (0).
---      (These are game sounds, so they DO get muted by the sound cut.)
+-- true when `name` is one of the player's own sound FILES (not a built-in "event:")
+SND.isFile = function(name)
+    return name ~= nil and name ~= "" and name:sub(1, 6) ~= "event:"
+end
+-- A picked filename -> the path the game can open, or nil if it isn't there. A bare
+-- name lives in our sounds folder; be forgiving about the leading slash (try both).
+SND.resolve = function(name)
+    local src = name
+    if not src:find("/", 1, true) then src = SOUND_DIR .. src end
+    local found
+    pcall(function()
+        if FS:fileExists(src) then found = src; return end
+        local alt = (src:sub(1, 1) == "/") and src:sub(2) or ("/" .. src)
+        if FS:fileExists(alt) then found = alt end
+    end)
+    return found
+end
+-- the player's sound files in the sounds folder, A-Z (formats the game's FMOD reads)
+SND.list = function()
+    local out, seen = {}, {}
+    pcall(function()
+        if not (FS and FS:directoryExists(SOUND_DIR)) then return end
+        for _, ext in ipairs(SND.EXTS) do
+            for _, p in ipairs(FS:findFiles(SOUND_DIR, "*." .. ext, 0, false, true) or {}) do
+                local name = tostring(p):match("([^/\\]+)$")
+                if name and not seen[name:lower()] then
+                    seen[name:lower()] = true
+                    out[#out + 1] = name
+                end
+            end
+        end
+    end)
+    table.sort(out, function(a, b) return a:lower() < b:lower() end)
+    SND.ok = {}   -- the folder may have changed: re-check any "not found" warning
+    return out
+end
+-- Dropdown of the sound files (no typing = no typos, no missing ".ogg"). Writes the
+-- picked name into `buf` and returns true when the choice changed. `blankLabel`
+-- (optional) adds an empty choice with that label. Rescans the folder every time it
+-- opens, so a newly dropped file shows up without a restart.
+SND.pick = function(label, buf, blankLabel)
+    local cur = ffi.string(buf)
+    local preview = (cur ~= "") and cur or (blankLabel or "(choose a sound file)")
+    local changed = false
+    if im.BeginCombo(label, preview) then
+        if not SND.opened[label] then
+            SND.opened[label] = true
+            SND.files = SND.list()
+        end
+        if blankLabel and im.Selectable1(blankLabel, cur == "") then
+            setBuf(buf, EVENT_CAP, ""); changed = true
+        end
+        for _, name in ipairs(SND.files) do
+            if im.Selectable1(name, name == cur) then
+                setBuf(buf, EVENT_CAP, name); changed = true
+            end
+        end
+        if #SND.files == 0 then
+            im.TextDisabled("No sound files yet - use 'Open sounds folder'.")
+        end
+        im.EndCombo()
+    else
+        SND.opened[label] = nil
+    end
+    -- the saved sound isn't in the folder (renamed/deleted, or a typo from before this
+    -- was a dropdown): say so here instead of staying silent in-game
+    if SND.isFile(cur) then
+        if SND.ok[cur] == nil then SND.ok[cur] = (SND.resolve(cur) ~= nil) end
+        if not SND.ok[cur] then
+            im.TextColored(im.ImVec4(1.0, 0.45, 0.35, 1.0), "Not in the sounds folder: " .. cur)
+        end
+    end
+    return changed
+end
+
+-- Death sting. The sound setting is one of two things:
+--   1. The player's own audio FILE (picked from the sounds folder, e.g. "hit.ogg").
+--      Played through the game's intercom (Engine.Audio.intercomPlayPacenote, the
+--      same call the rally co-driver and the rally editor's custom clips use). Since
+--      0.40 that is the only way a loose file plays: playOnce accepts it and stays
+--      silent. The intercom has no volume/fade of its own, so a file plays at the
+--      game's Intercom volume (Options > Audio). muteGame() leaves the Intercom (and
+--      Other) unmuted so a cut never silences it.
+--   2. A built-in FMOD event ("event:>UI>..." plays 2D on the never-muted Gui
+--      channel; any other "event:..." is a vehicle sound, played on the vehicle's
+--      reference node and muted by the cut like other game sounds).
 local function playDeathSound(ev, vol)
     pcall(function()
         ev = ev or ffi.string(soundEventBuf)   -- caller can pass a specific sound (e.g. the pass-out one)
@@ -1176,41 +1286,33 @@ local function playDeathSound(ev, vol)
                     "if sounds and sounds.playSoundOnceFollowNode then sounds.playSoundOnceFollowNode([[" ..
                     ev .. "]], 0, " .. string.format("%.3f", vol) .. ") end")
             end
-        else
-            -- custom file OR UI event: 2D on the UI channel (survives the cut)
-            local src = ev
-            if not isEvent then
-                -- A bare filename (no folder) resolves into our own settings
-                -- folder, so users only type "mysound.ogg".
-                if not src:find("/", 1, true) then
-                    src = SOUND_DIR .. src
-                end
-                -- be forgiving about the leading slash: try both forms
-                if FS and not FS:fileExists(src) then
-                    local alt = (src:sub(1, 1) == "/") and src:sub(2) or ("/" .. src)
-                    if FS:fileExists(alt) then
-                        src = alt
-                    else
-                        log('W', "DeathScreen", "Death sound file not found: " .. src ..
-                            "  (drop your .ogg in the BeamNG userfolder's settings/DeathScreen/)")
-                    end
-                end
+            return
+        end
+        if not (Engine and Engine.Audio) then return end
+        if not isEvent then
+            local src = SND.resolve(ev)
+            if not src then
+                log('W', "DeathScreen", "Death sound file not found: " .. ev ..
+                    "  (put it in the BeamNG userfolder's settings/DeathScreen/ folder)")
+                return
             end
-            if Engine and Engine.Audio then
-                stopDeathSound()   -- cut any still-playing sting first
-                local sfx = Engine.Audio.playOnce('AudioGui', src, { volume = vol })
-                currentSoundId = sfx and sfx.sourceId or nil
-                -- optional fade-out: schedule a faded :stop() near the sound's
-                -- natural end so it eases out instead of cutting off. sfx.len is
-                -- in seconds (same field ambientSound.lua uses).
-                if currentSoundId and soundFadePtr[0] then
-                    local len = sfx and tonumber(sfx.len)
-                    local fadeDur = soundFadeDurPtr[0]
-                    if len and len > 0 and len < 3600 and len > fadeDur + 0.05 then
-                        soundFadeTimer  = len - fadeDur
-                        soundFadeAmount = fadeDur
-                    end
-                end
+            stopDeathSound()   -- cut any still-playing sting first
+            local ch = Engine.Audio.intercomPlayPacenote({ filename = src })
+            SND.ic = (type(ch) == "number") and ch or nil
+            return
+        end
+        stopDeathSound()   -- cut any still-playing sting first
+        local sfx = Engine.Audio.playOnce('AudioGui', ev, { volume = vol })
+        SND.id = sfx and sfx.sourceId or nil
+        -- optional fade-out: schedule a faded :stop() near the sound's natural end
+        -- so it eases out instead of cutting off. sfx.len is in seconds (same field
+        -- ambientSound.lua uses).
+        if SND.id and soundFadePtr[0] then
+            local len = sfx and tonumber(sfx.len)
+            local fadeDur = soundFadeDurPtr[0]
+            if len and len > 0 and len < 3600 and len > fadeDur + 0.05 then
+                SND.fadeT   = len - fadeDur
+                SND.fadeAmt = fadeDur
             end
         end
     end)
@@ -1456,7 +1558,7 @@ local function triggerDeathScreen(force, crashForce, held, injSpeed)
     if not force and not enabledPtr[0] then return end
     if not force and not held and not (blackoutPtr[0] or showTextPtr[0] or INJ.on[0]) then return end   -- need black, message, or injury to show
 
-    installUI()
+    installUI(true)   -- forced: re-sends the overlay in case the UI page was reloaded (no-op if it's there)
     if not uiInstalled then return end
 
     -- Optionally scale the blackout with how hard the crash was (Kyle's idea):
@@ -1631,6 +1733,34 @@ end
 --------------------------------------------------------------------------------
 -- DETECTION  (runs every frame in onUpdate)
 --------------------------------------------------------------------------------
+-- Sudden stop: feed this frame's velocity (m/s vector) and it works out the biggest
+-- change against any sample from the last STOP.dt seconds. Vector difference, so a
+-- side hit or a bounce off a wall counts too, not just braking straight down. The
+-- result is held for the crash window (WINDOW_SEC) so a stop that happened a moment
+-- before the damage piled up still counts. Fixed arrays, so no per-frame garbage.
+STOP.update = function(now, vx, vy, vz)
+    local S = STOP
+    local i = S.i % S.N + 1
+    S.i = i
+    S.t[i], S.x[i], S.y[i], S.z[i] = now, vx, vy, vz
+    if S.n < S.N then S.n = S.n + 1 end
+    local best2, j = 0, i
+    for k = 2, S.n do
+        j = (j - 2) % S.N + 1                          -- one sample further back (wraps)
+        if k > 2 and now - S.t[j] > S.dt then break end  -- (always use the previous one: low fps)
+        local dx, dy, dz = vx - S.x[j], vy - S.y[j], vz - S.z[j]
+        local d2 = dx * dx + dy * dy + dz * dz
+        if d2 > best2 then best2 = d2 end
+    end
+    local kmh = math.sqrt(best2) * 3.6
+    if kmh >= S.peak or now - S.peakT > WINDOW_SEC then S.peak = kmh; S.peakT = now end
+    if kmh > S.best then S.best = kmh end
+end
+-- forget the velocity history (vehicle switch / reset / repair: a teleport isn't a crash)
+STOP.reset = function()
+    STOP.n = 0; STOP.peak = 0; STOP.peakT = 0
+end
+
 local function updateDetection(dtReal)
     uiClock = uiClock + (dtReal or 0)
     frameDamageDelta = 0     -- reset each frame; set below when new damage arrives
@@ -1649,6 +1779,7 @@ local function updateDetection(dtReal)
         dmgWindow = {}
         recentDamage = 0
         peakDamage = 0        -- fresh vehicle, fresh peak
+        STOP.reset(); STOP.best = 0
         return
     end
 
@@ -1659,11 +1790,13 @@ local function updateDetection(dtReal)
         dmgWindow = {}
         recentDamage = 0
         peakDamage = 0
+        STOP.reset(); STOP.best = 0
         return
     end
 
     local speed = (mo.vel and mo.vel:length() * 3.6) or 0
     DEF.speed = speed
+    if mo.vel then STOP.update(uiClock, mo.vel.x, mo.vel.y, mo.vel.z) end
 
     if delta > 0 then
         frameDamageDelta = delta     -- feed the damage vignette
@@ -1700,12 +1833,17 @@ local function updateDetection(dtReal)
         for i = 1, #dmgWindow do
             if dmgWindow[i].s and dmgWindow[i].s > impactSpeed then impactSpeed = dmgWindow[i].s end
         end
-        if impactSpeed >= minSpeedPtr[0] and enabledPtr[0] and cooldownTimer <= 0 then
+        -- and (optionally) a real sudden stop in the same crash window, so damage that
+        -- piles up without a hard impact (heavy vehicle, slow crush) doesn't count
+        local stopOk = (not STOP.on[0]) or STOP.peak >= STOP.kmh[0]
+        if impactSpeed >= minSpeedPtr[0] and stopOk and enabledPtr[0] and cooldownTimer <= 0 then
             if blackoutPtr[0] or showTextPtr[0] or INJ.on[0] then   -- black screen, OR just the message/injury over gameplay
-                lastReason = string.format("%.0f dmg @ %d km/h", recentDamage, math.floor(impactSpeed + 0.5))
+                lastReason = string.format("%.0f dmg @ %d km/h, stop %d km/h", recentDamage,
+                    math.floor(impactSpeed + 0.5), math.floor(STOP.peak + 0.5))
                 triggerDeathScreen(false, recentDamage, nil, impactSpeed)
             elseif SM.on[0] then                         -- no overlay content, only slow-mo: bullet-time alone
-                lastReason = string.format("slow-mo: %.0f dmg @ %d km/h", recentDamage, math.floor(impactSpeed + 0.5))
+                lastReason = string.format("slow-mo: %.0f dmg @ %d km/h, stop %d km/h", recentDamage,
+                    math.floor(impactSpeed + 0.5), math.floor(STOP.peak + 0.5))
                 triggerSlowmoOnly(recentDamage)
             end
         end
@@ -1888,8 +2026,8 @@ local function drawEffects()
         if checkbox("Death sound", soundPtr,
             "Play a sound the moment it triggers.") then dirty = true end
         if soundPtr[0] then
-            if im.InputText("Sound", soundEventBuf, EVENT_CAP) then dirty = true end
-            helpMarker("Your OWN sound: drop a .ogg into the mod's settings/DeathScreen folder (use the button below) and type just its name, e.g.  hit.ogg  -- it plays even with 'Cut game sound' on.")
+            if SND.pick("Sound", soundEventBuf) then dirty = true end
+            helpMarker("Your OWN sound: put a sound file (.ogg, .wav, .mp3 or .flac) in the sounds folder (button below), then pick it here. The list refreshes every time you open it. It plays even with 'Cut game sound' on.")
             if im.Button("Open sounds folder") then
                 -- open the settings/DeathScreen folder in the OS file explorer so people
                 -- know exactly where to drop their .ogg (create it first if it's not there)
@@ -1898,14 +2036,19 @@ local function drawEffects()
                     if Engine and Engine.Platform then Engine.Platform.exploreFolder(SOUND_DIR) end
                 end)
             end
-            helpMarker("Opens the folder where your custom sound files go, in Windows Explorer. Drop your .ogg here, then type its filename in the Sound box above.")
-            if slider("svol", "Volume", soundVolPtr, 0.0, 3.0, "%.2f",
-                "Sound volume. 1.0 = normal, higher = louder.") then dirty = true end
-            if checkbox("Fade out sound", soundFadePtr,
-                "Ease the sound out near its end instead of cutting off abruptly.") then dirty = true end
-            if soundFadePtr[0] then
-                if slider("sfade", "Fade length", soundFadeDurPtr, 0.1, 10.0, "%.1f s",
-                    "How long the fade-out at the end takes.") then dirty = true end
+            helpMarker("Opens the folder where your sound files go, in Windows Explorer. Drop a file in, then pick it in the Sound list above.")
+            if SND.isFile(ffi.string(soundEventBuf)) then
+                -- files play through the game's intercom, which has no volume/fade of its own
+                im.TextDisabled("Loudness: the game's Intercom volume (Options > Audio).")
+            elseif ffi.string(soundEventBuf) ~= "" then   -- a built-in "event:" sound saved before the dropdown
+                if slider("svol", "Volume", soundVolPtr, 0.0, 3.0, "%.2f",
+                    "Sound volume. 1.0 = normal, higher = louder.") then dirty = true end
+                if checkbox("Fade out sound", soundFadePtr,
+                    "Ease the sound out near its end instead of cutting off abruptly.") then dirty = true end
+                if soundFadePtr[0] then
+                    if slider("sfade", "Fade length", soundFadeDurPtr, 0.1, 10.0, "%.1f s",
+                        "How long the fade-out at the end takes.") then dirty = true end
+                end
             end
             if im.Button("Test sound") then playDeathSound() end
         end
@@ -2193,6 +2336,12 @@ local function drawSettingsWindow()
                 "How hard a crash has to be to trigger. Higher = only bigger crashes count. Use the readout below to tune it.") then dirty = true end
             if slider("spd", "Min speed", minSpeedPtr, 0.0, 60.0, "%.0f km/h",
                 "Won't trigger unless you were going at least this fast. Blocks false alarms from fire or slow crushing.") then dirty = true end
+            if checkbox("Needs a sudden stop", STOP.on,
+                "Only count a crash that really stops you hard: you have to lose a lot of speed in a split second, like in a real crash. Crash damage on its own depends on the car (a heavy truck racks up big numbers from a slow bump), so this stops small knocks from killing you and feels the same in every car. Off = crash damage alone decides.") then dirty = true end
+            if STOP.on[0] then
+                if slider("stopkmh", "Sudden stop", STOP.kmh, 5.0, 150.0, "%.0f km/h",
+                    "How much speed you must lose in a split second (0.15 s) for it to count. 25 = a proper crash. Lower = more crashes count, higher = only brutal ones. Watch 'Biggest sudden stop' below to tune it.") then dirty = true end
+            end
             if checkbox("Pass out when upside down", PASSOUT.on,
                 "A second way to trigger the blackout: if you're left upside down (on the roof) for long enough, the driver passes out. The black screen HOLDS until you're flipped back over or you reset. No crash needed. Works even with 'Enable blackout' OFF (pass-out blackouts without crash blackouts) - only the global 'Enabled' has to be on.") then dirty = true end
             if PASSOUT.on[0] then
@@ -2207,18 +2356,24 @@ local function drawSettingsWindow()
                 if checkbox("Play death sound on pass-out", PASSOUT.playSound,
                     "When you pass out from being upside down, also play a sound (crashes still use the main Death sound). Off = stay silent on a pass-out. Needs 'Death sound' turned on under Effects.") then dirty = true end
                 if PASSOUT.playSound[0] then
-                    if im.InputText("Pass-out sound", PASSOUT.soundBuf, EVENT_CAP) then dirty = true end
-                    helpMarker("Optional: a DIFFERENT sound for passing out, e.g. faint.ogg. Same folder as the Death sound (use its 'Open sounds folder' button under Effects). Leave blank to reuse your main Death sound.")
-                    if slider("flipvol", "Pass-out volume", PASSOUT.soundVol, 0.0, 3.0, "%.2f",
-                        "How loud the pass-out sound plays (1.0 = normal). Separate from the crash Death sound's volume.") then dirty = true end
+                    if SND.pick("Pass-out sound", PASSOUT.soundBuf, "(same as Death sound)") then dirty = true end
+                    helpMarker("Optional: a DIFFERENT sound for passing out, e.g. faint.ogg, from the same sounds folder as the Death sound (its 'Open sounds folder' button is under Effects). '(same as Death sound)' reuses your main Death sound.")
+                    local ps = ffi.string(PASSOUT.soundBuf)
+                    if ps == "" then ps = ffi.string(soundEventBuf) end
+                    if ps ~= "" and not SND.isFile(ps) then   -- built-in "event:" sounds only (files: Intercom volume)
+                        if slider("flipvol", "Pass-out volume", PASSOUT.soundVol, 0.0, 3.0, "%.2f",
+                            "How loud the pass-out sound plays (1.0 = normal). Separate from the crash Death sound's volume.") then dirty = true end
+                    end
                 end
             end
             im.Dummy(im.ImVec2(0, 3))
             im.Text(string.format("Current crash force: %.0f", recentDamage))
             im.Text(string.format("Biggest so far: %.0f", peakDamage))
             im.SameLine()
-            if im.Button("Reset##peak") then peakDamage = 0 end
+            if im.Button("Reset##peak") then peakDamage = 0; STOP.best = 0 end
             helpMarker("Do a light tap and note the biggest number, then a real crash and note that. Set 'Crash severity' between the two. Clears when you reset your vehicle.")
+            im.Text(string.format("Biggest sudden stop: %.0f km/h", STOP.best))
+            helpMarker("The most speed you lost in a split second since your last reset. A light tap shows a small number, a real crash a big one - set 'Sudden stop' between them.")
         end
 
         --------------------------------------------------------------------------
@@ -2279,9 +2434,15 @@ local function drawFirstRunNotice()
         im.TextWrapped("This window opened automatically the first time. To reopen it after you close it, bind a key to 'Death Screen: Settings' under Options > Controls > Death Screen.")
         im.Dummy(im.ImVec2(0, 8))
         if im.Button("Open controls") then
-            -- jump straight to the bindings page (the exact UI route); MenuOpenModule
-            -- takes a {state=...} table, same as bigMapMode uses to open the bigmap.
-            pcall(function() guihooks.trigger('MenuOpenModule', {state = 'menu.options.controls.bindings'}) end)
+            pcall(function()
+                -- menus are routed from Lua and Options is one screen with a category param
+                -- (the old menu.options.controls.bindings state is a blank page now). Same
+                -- call the game's own main menu makes.
+                local v2 = not (ui_menuManager and ui_menuManager.isPauseV2Enabled)
+                    or ui_menuManager.isPauseV2Enabled()
+                ui_router.navigate((getMissionFilename() ~= "" and v2) and "pause.options" or "options",
+                    { category = "controls" })
+            end)
             noticeSeen = true
             saveSettings()
         end
@@ -2367,13 +2528,21 @@ local deactivated = false
 -- loading screen. We QUERY this each frame (the onUiChangedState hook isn't broadcast to
 -- arbitrary extensions, so relying on it left the window hidden forever). The game itself
 -- treats the main menu as getMissionFilename()=="" (see core_gamestate.sendShowMainMenu),
--- and loadingScreenActive() is true during the load screens.
+-- and core_gamestate.loading() is a read-only "is a loading screen up" check.
+-- NEVER call core_gamestate.loadingScreenActive() here: despite the name it is not a query,
+-- it is the UI's "my loading screen is now up" signal. Calling it every frame (1.0.0-1.0.3)
+-- spammed the log with "ui told us loading screen is now loaded", cost players FPS, and
+-- told the game a loading screen was up when it wasn't. pcall on plain function refs (no
+-- closure) so this per-frame check allocates nothing.
 local function inGameplay()
-    local ok, res = pcall(function()
-        return getMissionFilename() ~= ""
-           and not (core_gamestate and core_gamestate.loadingScreenActive and core_gamestate.loadingScreenActive())
-    end)
-    return ok and res == true
+    local ok, mission = pcall(getMissionFilename)
+    if not ok or mission == nil or mission == "" then return false end
+    local gs = core_gamestate
+    if gs and type(gs.loading) == "function" then
+        local ok2, busy = pcall(gs.loading)
+        if ok2 and busy then return false end
+    end
+    return true
 end
 
 -- "Pass out" trigger: if the car is left upside down (roof-down) long enough, the
@@ -2521,15 +2690,15 @@ local function onUpdate(dtReal)
         if slowmoTimer <= 0 then restoreSpeed() end
     end
 
-    if soundFadeTimer > 0 then
-        soundFadeTimer = soundFadeTimer - (dtReal or 0)
-        if soundFadeTimer <= 0 then
-            soundFadeTimer = 0
+    if SND.fadeT > 0 then
+        SND.fadeT = SND.fadeT - (dtReal or 0)
+        if SND.fadeT <= 0 then
+            SND.fadeT = 0
             pcall(function()
-                local snd = currentSoundId and scenetree.findObjectById(currentSoundId)
-                if snd then snd:stop(soundFadeAmount) end   -- ease it out at the end
+                local snd = SND.id and scenetree.findObjectById(SND.id)
+                if snd then snd:stop(SND.fadeAmt) end   -- ease it out at the end
             end)
-            currentSoundId = nil
+            SND.id = nil
         end
     end
 
@@ -2552,7 +2721,7 @@ end
 local function onExtensionLoaded()
     loadSettings()
     refreshPresets()   -- load presets from the Presets/ folder (loadSettings migrated any legacy ones)
-    log('I', "DeathScreen", "Death Screen loaded. Bind keys under Options > Controls > Bindings > Death Screen.")
+    log('I', "DeathScreen", "Death Screen loaded. Bind keys under Options > Controls > Death Screen.")
 end
 
 local function onExtensionUnloaded()
@@ -2605,6 +2774,7 @@ local function onVehicleResetted(vid)
     dmgWindow = {}
     recentDamage = 0
     dmgAccum = 0
+    STOP.reset(); STOP.best = 0   -- a reset/recover jumps the speed to 0: that isn't a crash
     dmgClear()   -- clear the damage flash on reset
     local mo = map and map.objects and map.objects[vid]
     lastDamage = (mo and mo.damage) or 0
@@ -2640,6 +2810,9 @@ M.onExtensionUnloaded = onExtensionUnloaded
 M.onVehicleResetted = onVehicleResetted
 M.onClientEndMission = onClientEndMission
 M.onModDeactivated = onModDeactivated   -- shut down cleanly when our mod is disabled
+-- the game's UI page was (re)loaded: our injected overlay is gone with the old page, so
+-- re-inject it on the next gameplay frame (else it only worked until the first UI reload)
+M.onUiReady = function() uiInstalled = false end
 M.onInit = function() setExtensionUnloadMode(M, "manual") end
 
 return M
