@@ -53,6 +53,14 @@ local STOP = {
     peak = 0, peakT = 0,         -- biggest stop in the current crash window (held WINDOW_SEC)
     best = 0,                    -- biggest stop since the last reset (tuning readout)
 }
+-- Respawn protection + "Block controls while dead", in one table (the main chunk is near
+-- LuaJIT's 200-locals cap). Functions are attached further down, next to the trigger.
+local DRIVER = {
+    protect = im.FloatPtr(3.0),    -- seconds after a reset/recover/spawn/switch with no death screen (0 = off)
+    left    = 0,                   -- respawn protection still to run, in seconds
+    block   = im.BoolPtr(false),   -- your steering/throttle/brake/clutch/parking brake do nothing while dead
+    vid     = nil,                 -- the car whose controls are blocked right now (nil = none)
+}
 -- Pass-out (upside-down) settings grouped in a table (keeps the file under LuaJIT's
 -- 200-locals-per-chunk cap; same reason as the SM slow-mo table).
 local PASSOUT = {
@@ -369,6 +377,8 @@ local function saveSettings2(t)
     t.noticeSeen    = noticeSeen
     t.stopOn        = STOP.on[0]
     t.stopKmh       = STOP.kmh[0]
+    t.respawnProtect = DRIVER.protect[0]
+    t.blockControls = DRIVER.block[0]
 end
 
 local function buildSettings()
@@ -505,6 +515,8 @@ local function loadSettings2(s)
     if s.noticeSeen ~= nil then noticeSeen     = (s.noticeSeen == true) end
     if s.stopOn     ~= nil then STOP.on[0]     = (s.stopOn == true) end
     if s.stopKmh    ~= nil then STOP.kmh[0]    = math.max(5.0, math.min(150.0, tonumber(s.stopKmh) or 25.0)) end
+    if s.respawnProtect ~= nil then DRIVER.protect[0] = math.max(0.0, math.min(30.0, tonumber(s.respawnProtect) or 3.0)) end
+    if s.blockControls  ~= nil then DRIVER.block[0]   = (s.blockControls == true) end
     -- one-time migration: presets used to live in settings.json; move each to its own file
     -- in Presets/, then re-save settings.json (buildSettings no longer includes them, so the
     -- old `presets` key is dropped). Guarded on fileExists so it never clobbers a newer file.
@@ -1551,6 +1563,84 @@ local function queryDeform()
     end)
 end
 
+--------------------------------------------------------------------------------
+-- RESPAWN PROTECTION + BLOCKED CONTROLS
+--------------------------------------------------------------------------------
+-- Respawn protection: after a reset, recover, spawn or car switch, nothing fires for
+-- DRIVER.protect seconds (e.g. someone rear-ending you right after you respawn online).
+-- It holds back the same things as the post-blackout cooldown: the death screen, slow-mo
+-- on its own and passing out. The crash blur and damage flash still react. It has its own
+-- timer (counted down in onUpdate) so lowering the slider can cut it short.
+DRIVER.protectNow = function()
+    DRIVER.left = DRIVER.protect[0]
+end
+-- When respawn protection or the 2 s lock after a death screen ends, forget the crash damage
+-- and sudden stop from during it. Both are held for WINDOW_SEC, so a hit it held back could
+-- otherwise black you out the moment it ends. Only hits after it count.
+DRIVER.forget = function()
+    dmgWindow = {}; recentDamage = 0   -- the damage it held back...
+    STOP.reset()                       -- ...and the sudden stop that came with it
+end
+
+-- Blocked controls run in the car's own Lua, through the game's per-input source switch
+-- (input.setAllowedInputSource; the force-feedback calibration uses it to keep your wheel
+-- from steering). While "DeathScreen" is the only allowed source, the player's steering,
+-- throttle, brake, clutch and parking brake don't reach the car, but the game still
+-- records them (input.lastInputs), so on release whatever you're holding takes effect at
+-- once. Zeros sent under our own source let go of the pedals and the wheel; the parking
+-- brake keeps its setting. A parked car's handbrake key TOGGLES (input.toggleEvent), which
+-- skips the source switch, so that is held off too. The handbrake is only re-applied on
+-- release if it was pressed while dead (a stale value could undo a toggled-on handbrake).
+DRIVER.BLOCK_CMD = [[
+    if not (input and input.setAllowedInputSource and input.state) then return end
+    for _, t in ipairs({"steering", "throttle", "brake", "clutch", "parkingbrake"}) do
+        input.setAllowedInputSource(t, "DeathScreen", true)
+    end
+    for _, t in ipairs({"steering", "throttle", "brake", "clutch"}) do
+        local s = input.state[t]
+        if s then input.event(t, 0, s.filter, s.angle, s.lockType, s.osClockHP, "DeathScreen") end
+    end
+    local held = input.lastInputs and input.lastInputs["local"]
+    if held then held.parkingbrake = nil end
+    if not _dsToggleEvent and input.toggleEvent then
+        local toggle = input.toggleEvent
+        _dsToggleEvent = toggle
+        input.toggleEvent = function(t, ...) if t ~= "parkingbrake" then return toggle(t, ...) end end
+    end
+]]
+DRIVER.UNBLOCK_CMD = [[
+    if not (input and input.allowedInputSources and input.state) then return end
+    local held = (input.lastInputs and input.lastInputs["local"]) or {}
+    for _, t in ipairs({"steering", "throttle", "brake", "clutch", "parkingbrake"}) do
+        local a = input.allowedInputSources[t]
+        if a and a.DeathScreen then
+            a.DeathScreen = nil
+            if next(a) == nil then input.setAllowedInputSource(t, nil) end
+            local s = input.state[t]
+            if s and held[t] ~= nil then input.event(t, held[t], s.filter, s.angle, s.lockType, s.osClockHP) end
+        end
+    end
+    if _dsToggleEvent then input.toggleEvent = _dsToggleEvent; _dsToggleEvent = nil end
+]]
+-- block the player's car once per death screen; DRIVER.vid remembers which car, so the
+-- right one is released even after a car switch
+DRIVER.blockNow = function()
+    if not DRIVER.block[0] or DRIVER.vid then return end
+    local veh = be:getPlayerVehicle(0)
+    if not veh then return end
+    DRIVER.vid = be:getPlayerVehicleID(0)
+    pcall(function() veh:queueLuaCommand(DRIVER.BLOCK_CMD) end)
+end
+DRIVER.unblock = function()
+    local vid = DRIVER.vid
+    if not vid then return end
+    DRIVER.vid = nil
+    pcall(function()
+        local veh = be:getObjectByID(vid)
+        if veh then veh:queueLuaCommand(DRIVER.UNBLOCK_CMD) end
+    end)
+end
+
 local function triggerDeathScreen(force, crashForce, held, injSpeed)
     if isShowing then return end
     -- crash blackout is gated by 'Enable blackout'; a pass-out (held) is its own trigger
@@ -1625,6 +1715,7 @@ local function triggerDeathScreen(force, crashForce, held, injSpeed)
     isShowing   = true
     heldActive  = held or false
     activeTimer = (fadeInMs + holdMs + fadeOutMs) / 1000 + 0.25   -- (ignored while heldActive)
+    DRIVER.blockNow()   -- "Block controls while dead" (released in onUpdate as the screen clears)
     -- Hide the game's UI apps for the duration (the minimap otherwise sits on top of the
     -- black). Latched so the restore in restoreHiddenUI() only fires if we actually hid them.
     if UIAPPS.hide[0] and not UIAPPS.hidden then
@@ -1780,6 +1871,7 @@ local function updateDetection(dtReal)
         recentDamage = 0
         peakDamage = 0        -- fresh vehicle, fresh peak
         STOP.reset(); STOP.best = 0
+        DRIVER.protectNow()   -- respawn protection: a new or switched-to car
         return
     end
 
@@ -1791,6 +1883,7 @@ local function updateDetection(dtReal)
         recentDamage = 0
         peakDamage = 0
         STOP.reset(); STOP.best = 0
+        DRIVER.protectNow()   -- respawn protection: repaired / reset / replaced
         return
     end
 
@@ -1836,7 +1929,7 @@ local function updateDetection(dtReal)
         -- and (optionally) a real sudden stop in the same crash window, so damage that
         -- piles up without a hard impact (heavy vehicle, slow crush) doesn't count
         local stopOk = (not STOP.on[0]) or STOP.peak >= STOP.kmh[0]
-        if impactSpeed >= minSpeedPtr[0] and stopOk and enabledPtr[0] and cooldownTimer <= 0 then
+        if impactSpeed >= minSpeedPtr[0] and stopOk and enabledPtr[0] and cooldownTimer <= 0 and DRIVER.left <= 0 then
             if blackoutPtr[0] or showTextPtr[0] or INJ.on[0] then   -- black screen, OR just the message/injury over gameplay
                 lastReason = string.format("%.0f dmg @ %d km/h, stop %d km/h", recentDamage,
                     math.floor(impactSpeed + 0.5), math.floor(STOP.peak + 0.5))
@@ -2328,6 +2421,8 @@ local function drawSettingsWindow()
                     "Crash force at or above which you get the full 'Blackout length' and 'Darkness'. Watch 'Biggest so far' after a big crash to pick a good value.") then dirty = true end
             end
             if drawSoundCut() then dirty = true end   -- Cut game sound + audio-return (own function: keeps upvalues under Lua's 60 limit)
+            if checkbox("Block controls while dead", DRIVER.block,
+                "While the death screen is up, your steering, throttle, brake, clutch and parking brake do nothing: the car coasts with the pedals released and the steering let go, and the parking brake stays as it was. Everything else still works (reset, recover, camera, menus, gears, lights...). You get control back as the screen starts to clear, and anything you're still holding works straight away.") then dirty = true end
         end
 
         --------------------------------------------------------------------------
@@ -2366,6 +2461,8 @@ local function drawSettingsWindow()
                     end
                 end
             end
+            if slider("protect", "Respawn protection", DRIVER.protect, 0.0, 30.0, "%.1f s",
+                "After you reset, recover, spawn or switch cars, no death screen for this long - e.g. when someone rear-ends you right after you respawn online. It also holds back slow-mo and passing out. The crash blur and damage flash still show. 0 = off.") then dirty = true end
             im.Dummy(im.ImVec2(0, 3))
             im.Text(string.format("Current crash force: %.0f", recentDamage))
             im.Text(string.format("Biggest so far: %.0f", peakDamage))
@@ -2518,6 +2615,7 @@ local function cancelDeathScreen()
     recoveryBlurLevel = 0
     recoveryBlurArmed = false
     restoreHiddenUI()
+    DRIVER.unblock()         -- give the controls back (reset, map change, mod off...)
 end
 
 local wasWindowOpen = false
@@ -2591,7 +2689,7 @@ local function updateFlipout(dt)
         if (not z) or z > thr + FLIP_HYST then releasePassout() end
         return
     end
-    if not (enabledPtr[0] and PASSOUT.on[0]) or isShowing or cooldownTimer > 0 then   -- passout is independent of 'Enable blackout'
+    if not (enabledPtr[0] and PASSOUT.on[0]) or isShowing or cooldownTimer > 0 or DRIVER.left > 0 then   -- passout is independent of 'Enable blackout'
         flipTimer = 0
         return
     end
@@ -2683,6 +2781,21 @@ local function onUpdate(dtReal)
         end
     elseif cooldownTimer > 0 and not heldActive then
         cooldownTimer = cooldownTimer - (dtReal or 0)
+        if cooldownTimer <= 0 then DRIVER.forget() end   -- lock over: a crash during it can't fire late
+    end
+    -- respawn protection counts down, never longer than the slider says: lowering the slider
+    -- (or Reset all to defaults, or loading a preset) cuts a running one short at once
+    if DRIVER.left > 0 then
+        DRIVER.left = math.min(DRIVER.left, DRIVER.protect[0]) - (dtReal or 0)
+        if DRIVER.left <= 0 then DRIVER.forget() end     -- protection over: same
+    end
+    -- blocked controls come back as the screen starts to clear (the recovery-blur moment),
+    -- or at once if the screen ended another way, blocking was switched off, or the player
+    -- is in a different car now
+    if DRIVER.vid and (not DRIVER.block[0] or not isShowing
+            or (not heldActive and activeTimer <= fadeOutPtr[0] + 0.25)
+            or be:getPlayerVehicleID(0) ~= DRIVER.vid) then
+        DRIVER.unblock()
     end
 
     if slowmoActive then
@@ -2770,6 +2883,7 @@ end
 local function onVehicleResetted(vid)
     if vid ~= be:getPlayerVehicleID(0) then return end
     cancelDeathScreen()
+    DRIVER.protectNow()   -- respawn protection starts now
     peakDamage = 0
     dmgWindow = {}
     recentDamage = 0
@@ -2808,6 +2922,7 @@ M.onExtensionLoaded = onExtensionLoaded
 M.onDeformResult = onDeformResult   -- async deform-direction result from the vehicle
 M.onExtensionUnloaded = onExtensionUnloaded
 M.onVehicleResetted = onVehicleResetted
+M.onStopRecovering = function() DRIVER.protectNow() end   -- recover (rewind) ended: respawn protection
 M.onClientEndMission = onClientEndMission
 M.onModDeactivated = onModDeactivated   -- shut down cleanly when our mod is disabled
 -- the game's UI page was (re)loaded: our injected overlay is gone with the old page, so

@@ -2,7 +2,7 @@
 
 A client-side BeamNG.drive mod that blacks out your screen for a moment when you crash hard - a cinematic knockout, GTA "WASTED"-style - then brings you back to your senses. Purely visual, and every part is tunable in-game.
 
-Works in singleplayer freeroam and in multiplayer (no server-side setup needed). Made for the latest version of BeamNG.drive; older versions aren't supported.
+Works in singleplayer freeroam and in multiplayer (no server-side setup needed). Made for BeamNG.drive 0.40.6; older versions aren't supported.
 
 ## Features
 
@@ -13,6 +13,8 @@ Works in singleplayer freeroam and in multiplayer (no server-side setup needed).
 - **Damage vignette** - an FPS-style colored edge flash on *any* crash, even light ones.
 - **Cut game sound** during the blackout, with the world's audio returning *before* your vision does.
 - **Pass out when upside down** - left on your roof too long and the driver blacks out, no crash needed.
+- **Respawn protection** - for a few seconds after you reset, recover or spawn, nothing can kill you, so getting rear-ended straight after a respawn online doesn't black you out again.
+- **Block controls while dead** (optional) - your steering, throttle, brake, clutch and parking brake do nothing until the screen starts to clear.
 - **Injury report (experimental)** - reads your car's *real crash deformation* to list the injuries you'd have sustained: where you got hit, whether the crumple zones saved you, and how badly.
 - Optional **slow-motion** (scales with the crash, works with *or* without the blackout), a **custom death sound**, and a fully-styled **on-screen message** (17 fonts, title + subtitle colors and sizes, glow, and screen position).
 - **Presets** - save your whole setup under a name and switch between them (a "cinematic" set, a "subtle" set...).
@@ -74,6 +76,7 @@ Save your whole current setup under a name, then load or switch between presets 
 | &nbsp;&nbsp;Hear game before you recover | on | - | Brings the world's audio back before the screen clears - hearing returns before sight. |
 | &nbsp;&nbsp;Audio returns after | 1.5 s | 0.1 - 8 | How long after the crash the audio comes back (while still black). |
 | &nbsp;&nbsp;Audio fade-in | 0.8 s | 0 - 5 | How long the audio takes to swell back in (0 = snaps on). |
+| Block controls while dead | off | - | While the death screen is up, your steering, throttle, brake, clutch and parking brake do nothing: the car coasts with the pedals released, and the parking brake stays as it was. Everything else still works (reset, recover, camera, menus, gears, lights). You get control back as the screen starts to clear, and anything you're still holding works straight away. |
 
 ### When it triggers
 
@@ -90,6 +93,7 @@ Save your whole current setup under a name, then load or switch between presets 
 | &nbsp;&nbsp;Come-to fade | 1.2 s | 0 - 5 | How gradually your vision returns when you come to. |
 | &nbsp;&nbsp;Play death sound on pass-out | on | - | Play a sound when you pass out (crashes still use the main Death sound). Off = silent pass-outs. Needs a Death sound enabled. |
 | &nbsp;&nbsp;Pass-out sound | (same as Death sound) | - | Optional: pick a *different* sound file just for passing out (e.g. `faint.ogg`, from the same sounds folder as the Death sound). |
+| Respawn protection | 3.0 s | 0 - 30 | After you reset, recover, spawn or switch cars, no death screen for this long - e.g. when someone rear-ends you right after you respawn online. Also holds back slow-mo and passing out; the crash blur and damage flash still show. 0 = off. |
 
 The window shows a **live damage readout**, a **peak**, and your **biggest sudden stop**. To dial it in: do a light tap and note the numbers, then a real crash and note those, and set **Crash severity** (and **Sudden stop**) between the two. Hit **Reset** between tests.
 
@@ -183,6 +187,7 @@ Settings are saved to `settings/DeathScreen/settings.json` in your BeamNG userfo
 - If it fires too easily, raise **Crash severity** (or **Sudden stop**); if it never fires on the crashes you care about, lower them - use the live readout to pick values.
 - Crashing again while the screen is still black is ignored until the current blackout finishes (plus a short cooldown so a tumbling wreck can't strobe the screen).
 - **Resetting or recovering your vehicle** while the death screen is up cancels it instantly: the black clears, audio and time scale come back, the sting stops, and the window reopens if it was hidden.
+- Playing online? **Respawn protection** stops a car that rear-ends you right after you reset from killing you again. Raise it if people keep piling in.
 
 ## Files
 
