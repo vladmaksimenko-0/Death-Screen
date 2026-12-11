@@ -1,6 +1,7 @@
 -- Death Screen (CLIENT)
 -- Blacks out the whole screen for a few seconds after a HARD crash, GTA-style,
--- so you get a clean "moment" to show off the wreck. Pure client-side visual:
+-- so you get a clean "moment" to show off the wreck. Client-side (visual, except the
+-- optional hazard lights, which use the car's real hazard switch):
 -- works in singleplayer freeroam and on BeamMP servers, no server plugin needed.
 --
 -- How it detects a HARD crash (and ignores light taps):
@@ -17,6 +18,22 @@
 -- then fades back. The settings window is imgui; open it with the keybind.
 
 local M = {}
+
+-- The mod's version, shown in the settings window footer. Bump it on every release.
+-- (Fields on M, not new locals: the main chunk is at 198 of LuaJIT's 200 locals.)
+M.VERSION = "1.0.6"
+-- The only official download pages: the footer lists them with Copy link buttons, so
+-- a reuploaded copy still points players to the real one. Same as LICENSE.
+-- canOpen = also an Open button. Only beamng.com: the game's web-link domain filter
+-- refuses github.com ("unable to open webpage due to domain filter" in beamng.log).
+M.OFFICIAL = {
+    { name = "BeamNG repository", url = "https://www.beamng.com/resources/death-screen.38590/", canOpen = true },
+    { name = "GitHub",            url = "https://github.com/vladmaksimenko-0/Death-Screen" },
+}
+-- Run after the game's core_sounds every frame: "Muffled hearing" (SND.muf) sends the sound
+-- engine the same inside-the-car filter value core_sounds does, so ours has to come last.
+-- (core_sounds is one of the game's startup extensions: always loaded, kept across levels.)
+M.dependencies = { "core_sounds" }
 
 local im = ui_imgui
 local ffi = require('ffi')
@@ -53,13 +70,22 @@ local STOP = {
     peak = 0, peakT = 0,         -- biggest stop in the current crash window (held WINDOW_SEC)
     best = 0,                    -- biggest stop since the last reset (tuning readout)
 }
--- Respawn protection + "Block controls while dead", in one table (the main chunk is near
--- LuaJIT's 200-locals cap). Functions are attached further down, next to the trigger.
+-- "Crash sensitivity" (When it triggers, both views): Low / Medium / High each set Crash
+-- severity (thresholdPtr) and Sudden stop (kmh) together; Medium = their defaults. Not saved:
+-- the level shown is worked out from the two numbers ("Custom" when they match none).
+STOP.LEVELS = { { th = 150000, kmh = 35 }, { th = 90000, kmh = 25 }, { th = 50000, kmh = 15 } }
+STOP.lvl = im.IntPtr(1)   -- the level's radio buttons: 0 Low / 1 Medium / 2 High / 3 Custom
+-- Respawn protection + "Block controls while dead" + "Hazard lights after a crash", in one
+-- table (the main chunk is near LuaJIT's 200-locals cap). Functions are attached further
+-- down, next to the trigger.
 local DRIVER = {
     protect = im.FloatPtr(3.0),    -- seconds after a reset/recover/spawn/switch with no death screen (0 = off)
     left    = 0,                   -- respawn protection still to run, in seconds
     block   = im.BoolPtr(false),   -- your steering/throttle/brake/clutch/parking brake do nothing while dead
     vid     = nil,                 -- the car whose controls are blocked right now (nil = none)
+    hazards = im.BoolPtr(false),   -- a crash or upside-down pass-out switches the car's hazard lights on
+    lift     = im.BoolPtr(true),   -- "Smooth lift on reset": a reset/recover lifts the black, and brings the sound back, over liftTime
+    liftTime = im.FloatPtr(1.0),   -- seconds that takes
 }
 -- Pass-out (upside-down) settings grouped in a table (keeps the file under LuaJIT's
 -- 200-locals-per-chunk cap; same reason as the SM slow-mo table).
@@ -71,6 +97,15 @@ local PASSOUT = {
     playSound = im.BoolPtr(true),   -- also play the custom death sound when you pass out (vs only on a crash)
     soundVol  = im.FloatPtr(1.0),   -- volume for the pass-out sound (its own knob, separate from the crash sound)
     angle     = im.FloatPtr(120.0), -- degrees tipped from upright before you pass out (90=on side, 180=full roof); cos(120)=-0.5
+    drown     = im.BoolPtr(false),  -- "Drowning blackout": black out once (nearly) the whole car is under water
+    drownTime = im.FloatPtr(5.0),   -- seconds (nearly) all under water before the slow fade to black starts
+    drownFadeIn  = im.FloatPtr(3.0),  -- seconds the drowning fade to black takes (slower than a pass-out)
+    drownFadeOut = im.FloatPtr(1.2),  -- seconds for vision to come back once the car is out of the water
+    drownCut     = im.BoolPtr(true),  -- cut the game sound while drowning (its own switch, not the crash's)
+    drownSndOut  = im.FloatPtr(3.0),  -- seconds the game sound takes to fade out as you drown (0 = cut at once; 3 = with the default fade)
+    drownSndBack = im.FloatPtr(0.8),  -- seconds the game sound takes to come back when you get out (0 = at once)
+    drownPlaySound = im.BoolPtr(true), -- also play the death sound when you drown (its own switch; same default as playSound)
+    drownSoundVol  = im.FloatPtr(1.0), -- volume for the drowning sound (its own knob; same default as soundVol)
 }
 local opacityPtr   = im.FloatPtr(1.0)     -- how black (1.0 = fully black)
 local scalePtr     = im.BoolPtr(false)    -- scale the blackout with how hard the crash was
@@ -115,21 +150,87 @@ local SM = {
 }
 local soundPtr        = im.BoolPtr(false) -- play a death sting on trigger
 local soundVolPtr     = im.FloatPtr(1.0)  -- sting volume
-local soundFadePtr    = im.BoolPtr(false) -- fade the sting out near its end instead of a hard cut
+local soundFadePtr    = im.BoolPtr(true)  -- fade the sting out near its end instead of a hard cut (on by default since 1.0.6)
 local soundFadeDurPtr = im.FloatPtr(1.0)  -- fade-out length (seconds)
 local soundEventBuf   = ffi.new("char[?]", EVENT_CAP)
 PASSOUT.soundBuf      = ffi.new("char[?]", EVENT_CAP)   -- optional separate sound for a pass-out (blank = reuse the main death sound)
+PASSOUT.drownSoundBuf = ffi.new("char[?]", EVENT_CAP)   -- drowning's own sound, the same way (blank = the main death sound)
 -- Sound playback state + the sound-file picker (a table: the file is at LuaJIT's
 -- 200-locals cap). Functions (list/resolve/pick) are attached further down.
 local SND = {
     id = nil,        -- SFX source id of a playOnce sting (built-in sound events)
-    ic = nil,        -- intercom channel id of a custom FILE sting (how files play on 0.40)
+    ic = nil,        -- intercom channel id of a custom FILE sting played there (SND.intercom, or the page couldn't)
     fadeT = 0,       -- >0: seconds until we start the end-of-sound fade
     fadeAmt = 0,     -- how long that fade lasts
     files = {},      -- sound files found in the folder (refreshed when a picker opens)
     opened = {},     -- picker label -> true while that dropdown is open
     ok = {},         -- filename -> found in the folder? (cache for the "not found" warning)
     EXTS = { "ogg", "wav", "mp3", "flac" },
+    -- the cut game sound (muteGame): level = where its volume is now (0 = silent, 1 = the
+    -- player's own), so a fade back can start from there; outT/outDur = a fade-out still
+    -- running (a drowning blackout set to fade the sound out instead of cutting it);
+    -- sq = the swell back running now is muffled hearing's (SND.back: it stays quiet longer)
+    level = 1, outT = 0, outDur = 0, sq = false,
+    -- a sound file playing in the UI page: web = { id, src, name } until it's stopped (a late
+    -- "it failed" for that id then plays it on the intercom), seq = the last id; preKey = the
+    -- files the page was last told to load ahead ("" = none, as a new page has)
+    web = nil, seq = 0, preKey = "",
+}
+-- Heartbeat + tinnitus: two sounds the game's UI page makes itself with the browser's own
+-- audio (WebAudio, next to the overlay), so no sound files. The game's volume channels don't
+-- reach that audio: "Cut game sound" never silences it, and it scales itself by the player's
+-- Master volume (SND.master). Both off by default. Functions are attached further down.
+SND.heart = {
+    on    = im.BoolPtr(false),   -- "Heartbeat on recovery": as you come to after a crash, pass-out or drowning blackout
+    vol   = im.FloatPtr(0.6),    -- its volume (0..1, then times the Master volume)
+    len   = im.FloatPtr(6.0),    -- seconds it lasts (it fades out towards the end)
+    rateA = im.FloatPtr(140),    -- beats per minute as you come to...
+    rateB = im.FloatPtr(70),     -- ...changing evenly to this by the end
+    pulse = im.BoolPtr(true),    -- the screen edges pulse with each beat
+    str   = im.FloatPtr(0.5),    -- how strongly they pulse (0..1)
+    color = im.ArrayFloat(3),    -- the pulse's color (DEF_COLOR until the player picks one)
+    DEF_COLOR = { 0.60, 0.02, 0.02 },
+}
+SND.ring = {
+    on   = im.BoolPtr(false),    -- "Tinnitus after a crash": a ringing in your ears from the crash on (crash blackouts only)
+    vol  = im.FloatPtr(0.4),     -- 0..1 of RING_MAX: capped, so it can never get loud
+    len  = im.FloatPtr(3.0),     -- seconds it rings, fading out
+    hz   = im.FloatPtr(3500),    -- its pitch
+    when = im.IntPtr(0),         -- "When it rings": 0 at the crash / 1 as you come to / 2 both (1 and 2 only with Muffled hearing on)
+}
+-- "Muffled hearing on recovery": after any blackout the game sound comes back slowly, muffled
+-- at first, through the game's own inside-the-car sound filter (the one its driver's view
+-- uses). That filter is only on or off, so it switches off while the sound is still quiet,
+-- where the change can't be heard, and the sound keeps rising. Off by default. Functions
+-- (start / drop / back / lift / test / apply) further down.
+SND.muf = {
+    on  = im.BoolPtr(false),     -- the switch
+    len = im.FloatPtr(4.0),      -- "Hearing returns over": seconds the sound takes to come back (from where it is to full)
+    phase = nil,                 -- "hold" / "back" (see SND.muf.apply), nil = off
+    AT = 0.2,                    -- the filter goes off once the sound is back to this much of its volume
+    DROP = 0.1,                  -- with the sound not cut, it drops to this much at once as the screen goes black
+    -- under both Audio fade-in sliders, greyed out while it's on (it brings the sound back itself)
+    NOTE = "With Muffled hearing on recovery, the sound comes back over its Hearing returns over time instead.",
+}
+SND.RING_MAX = 0.1   -- the ringing at full volume and full Master: a tenth of full scale (about -20 dB)
+-- With "Cut game sound" off it rings over the game sound, so this much louder (+8 dB; the cap
+-- is then a quarter of full scale): 0.40 x 2.5 = the ringing from the stage 4 sound test,
+-- which could be heard over the engine.
+SND.RING_LOUD = 2.5
+-- Death sounds: the player's sound FILES play in the game's UI page by default, through the
+-- same audio as the heartbeat, each with its own volume and fades (Master included). Ticked,
+-- SND.intercom plays them on the game's intercom instead, as 1.0.4-1.0.5 did: the output
+-- device picked in the game's audio options, at the Intercom volume, no volume or fades.
+-- SND.fx = each death sound's settings; buf / vol / the crash's fout + foutDur are the ones
+-- that already existed. Functions (url / preload / failed / drawFx / test) further down.
+SND.intercom = im.BoolPtr(false)
+SND.fx = {
+    crash = { buf = soundEventBuf, vol = soundVolPtr, fout = soundFadePtr, foutDur = soundFadeDurPtr,
+              fin = im.BoolPtr(false), finDur = im.FloatPtr(1.0) },
+    flip  = { buf = PASSOUT.soundBuf, vol = PASSOUT.soundVol,
+              fin = im.BoolPtr(false), finDur = im.FloatPtr(1.0), fout = im.BoolPtr(true), foutDur = im.FloatPtr(1.0) },
+    drown = { buf = PASSOUT.drownSoundBuf, vol = PASSOUT.drownSoundVol,
+              fin = im.BoolPtr(false), finDur = im.FloatPtr(1.0), fout = im.BoolPtr(true), foutDur = im.FloatPtr(1.0) },
 }
 local vignettePtr     = im.BoolPtr(false) -- tinted edge vignette instead of flat black
 local vignetteAfterPtr= im.BoolPtr(true)  -- true = vignette appears once the screen is black
@@ -216,6 +317,20 @@ local hideUIPtr    = im.BoolPtr(true)     -- hide this window while the death sc
 -- in mid-fade. Fields on the table, not bare locals: we're at LuaJIT's 200-local ceiling.
 local UIAPPS = { hide = im.BoolPtr(true), hidden = false,
                  forceCef = im.BoolPtr(false), cefForced = false, restoreT = 0 }
+-- The settings window's own state lives on this table too (same reason: the locals cap).
+-- simple = the Simple view: each effect's switch and the few settings most players change;
+-- false = the Advanced view, every setting. Switching only shows or hides rows, so every
+-- setting works whichever view is shown. A new install starts in Simple; a settings file from
+-- before the views (1.0.5 and older) starts in Advanced (loadSettings), so nothing seems to
+-- disappear. Saved in settings.json as view = "simple" / "advanced", like the window's open
+-- state: never in presets, and Reset all to defaults leaves it alone.
+-- pick = the preset picked in the Presets dropdown (nothing loads until you click Load);
+-- del = the preset whose X is waiting for "Delete?"; note = "Couldn't read this preset" for
+-- the preset named noteFor. COL = the view switch's colours (the view you're in is filled red).
+UIAPPS.simple = true
+UIAPPS.COL = { on = im.ImVec4(0.78, 0.20, 0.20, 1.00), off = im.ImVec4(0.15, 0.06, 0.06, 1.00),
+               hover = im.ImVec4(0.30, 0.10, 0.10, 1.00), text = im.ImVec4(1.00, 1.00, 1.00, 1.00),
+               dim = im.ImVec4(0.78, 0.72, 0.72, 1.00) }
 
 -- rolling damage window
 -- Injury report (Tier 1: severity-based flavour). INJURIES[tone][tier] = a pool of lines;
@@ -293,6 +408,7 @@ DVIG.color[2] = im.Float(DEFAULT_DMGCOLOR[3])
 for i = 0, 2 do subColorArr[i]        = im.Float(DEFAULT_SUBCOLOR[i + 1]) end
 for i = 0, 2 do INJ.color[i]          = im.Float(DEFAULT_INJCOLOR[i + 1]) end
 for i = 0, 2 do textShadowColorArr[i] = im.Float(DEFAULT_SHADOW[i + 1]) end
+for i = 0, 2 do SND.heart.color[i]    = im.Float(SND.heart.DEF_COLOR[i + 1]) end
 
 -- which collapsible sections are expanded, remembered across restarts. Keyed by
 -- the section label; `section()` fills in defaults on first run and flips
@@ -309,15 +425,16 @@ end
 local function ensurePresetDir()
     pcall(function() if FS and not FS:directoryExists(PRESETS_DIR) then FS:directoryCreate(PRESETS_DIR, true) end end)
 end
-local function refreshPresets()   -- rebuild the list from the folder (filename = preset name)
+local function refreshPresets()   -- rebuild the list from the folder: name (the file's name) -> its path
+    -- Only the names: a file is read when you Load it (loadPreset), so a broken one still shows
+    -- in the list, and can't fill the log with errors every second while the window is open.
     local found = {}
     pcall(function()
         if not FS or not FS:directoryExists(PRESETS_DIR) then return end
         local files = FS:findFiles(PRESETS_DIR, "*.json", 0, false, true) or {}
         for _, path in ipairs(files) do
             local base = tostring(path):match("([^/\\]+)%.json$")
-            local data = base and jsonReadFile(path)
-            if base and type(data) == "table" then found[base] = data end
+            if base then found[base] = tostring(path) end
         end
     end)
     presets = found
@@ -375,10 +492,51 @@ local function saveSettings2(t)
     t.hideUiApps    = UIAPPS.hide[0]
     t.forceCefUi    = UIAPPS.forceCef[0]
     t.noticeSeen    = noticeSeen
+    t.view          = UIAPPS.simple and "simple" or "advanced"   -- the window's view (never in presets, never reset)
     t.stopOn        = STOP.on[0]
     t.stopKmh       = STOP.kmh[0]
     t.respawnProtect = DRIVER.protect[0]
     t.blockControls = DRIVER.block[0]
+    t.hazards       = DRIVER.hazards[0]
+    t.drown         = PASSOUT.drown[0]
+    t.drownTime     = PASSOUT.drownTime[0]
+    t.drownFadeIn   = PASSOUT.drownFadeIn[0]
+    t.drownFadeOut  = PASSOUT.drownFadeOut[0]
+    t.drownSoundCut = PASSOUT.drownCut[0]
+    t.drownSoundOut = PASSOUT.drownSndOut[0]
+    t.drownSoundBack = PASSOUT.drownSndBack[0]
+    t.drownPlaySound = PASSOUT.drownPlaySound[0]
+    t.drownSound    = ffi.string(PASSOUT.drownSoundBuf)
+    t.drownSoundVol = PASSOUT.drownSoundVol[0]
+    t.resetLift     = DRIVER.lift[0]
+    t.resetLiftTime = DRIVER.liftTime[0]
+    t.heartbeat      = SND.heart.on[0]
+    t.heartVol       = SND.heart.vol[0]
+    t.heartLen       = SND.heart.len[0]
+    t.heartRateStart = SND.heart.rateA[0]
+    t.heartRateEnd   = SND.heart.rateB[0]
+    t.heartPulse     = SND.heart.pulse[0]
+    t.heartPulseStr  = SND.heart.str[0]
+    t.heartPulseColor = { tonumber(SND.heart.color[0]), tonumber(SND.heart.color[1]), tonumber(SND.heart.color[2]) }
+    t.tinnitus       = SND.ring.on[0]
+    t.tinnitusVol    = SND.ring.vol[0]
+    t.tinnitusLen    = SND.ring.len[0]
+    t.tinnitusPitch  = SND.ring.hz[0]
+    t.tinnitusWhen   = SND.ring.when[0]
+    t.muffle         = SND.muf.on[0]
+    t.muffleTime     = SND.muf.len[0]
+    local F = SND.fx   -- each death sound's fades (the crash's fade-out keys are soundFade / soundFadeDur)
+    t.soundIntercom       = SND.intercom[0]
+    t.soundFadeIn         = F.crash.fin[0]
+    t.soundFadeInDur      = F.crash.finDur[0]
+    t.flipSoundFadeIn     = F.flip.fin[0]
+    t.flipSoundFadeInDur  = F.flip.finDur[0]
+    t.flipSoundFade       = F.flip.fout[0]
+    t.flipSoundFadeDur    = F.flip.foutDur[0]
+    t.drownSoundFadeIn    = F.drown.fin[0]
+    t.drownSoundFadeInDur = F.drown.finDur[0]
+    t.drownSoundFade      = F.drown.fout[0]
+    t.drownSoundFadeDur   = F.drown.foutDur[0]
 end
 
 local function buildSettings()
@@ -443,17 +601,19 @@ end
 
 local function saveSettings()
     pcall(function() jsonWriteFile(SETTINGS_PATH, buildSettings(), true) end)
+    SND.preload()   -- a sound picked or switched on: the UI page loads it ahead of a crash
 end
 
 -- Snapshot the defaults NOW -- pointers still hold their declared defaults (no settings
 -- file has been loaded yet), so "Reset all to defaults" is always exactly correct with
--- no duplicated literals to drift. We DON'T reset the window layout, section state, or
--- the first-run notice (those are UI prefs, not effect settings).
+-- no duplicated literals to drift. We DON'T reset the window layout, section state, the
+-- first-run notice or the view (those are UI prefs, not effect settings).
 local DEFAULT_SETTINGS = {}
 pcall(function() DEFAULT_SETTINGS = buildSettings() end)
 DEFAULT_SETTINGS.windowOpen = nil
 DEFAULT_SETTINGS.sections   = nil
 DEFAULT_SETTINGS.noticeSeen = nil
+DEFAULT_SETTINGS.view       = nil
 DEFAULT_SETTINGS.presets    = nil    -- Reset-to-defaults must not wipe saved presets
 
 -- second half of the loader, split out purely to keep each function's upvalue
@@ -517,6 +677,60 @@ local function loadSettings2(s)
     if s.stopKmh    ~= nil then STOP.kmh[0]    = math.max(5.0, math.min(150.0, tonumber(s.stopKmh) or 25.0)) end
     if s.respawnProtect ~= nil then DRIVER.protect[0] = math.max(0.0, math.min(30.0, tonumber(s.respawnProtect) or 3.0)) end
     if s.blockControls  ~= nil then DRIVER.block[0]   = (s.blockControls == true) end
+    if s.hazards        ~= nil then DRIVER.hazards[0] = (s.hazards == true) end
+    if s.drown          ~= nil then PASSOUT.drown[0]  = (s.drown == true) end
+    if s.drownTime      ~= nil then PASSOUT.drownTime[0] = math.max(1.0, math.min(30.0, tonumber(s.drownTime) or 5.0)) end
+    if s.drownFadeIn    ~= nil then PASSOUT.drownFadeIn[0]  = math.max(0.0, math.min(10.0, tonumber(s.drownFadeIn) or 3.0)) end
+    if s.drownFadeOut   ~= nil then PASSOUT.drownFadeOut[0] = math.max(0.0, math.min(5.0, tonumber(s.drownFadeOut) or 1.2)) end
+    if s.drownSoundCut  ~= nil then PASSOUT.drownCut[0]     = (s.drownSoundCut == true) end
+    if s.drownSoundOut  ~= nil then PASSOUT.drownSndOut[0]  = math.max(0.0, math.min(5.0, tonumber(s.drownSoundOut) or 3.0)) end
+    if s.drownSoundBack ~= nil then PASSOUT.drownSndBack[0] = math.max(0.0, math.min(5.0, tonumber(s.drownSoundBack) or 0.8)) end
+    if s.drownPlaySound ~= nil then PASSOUT.drownPlaySound[0] = (s.drownPlaySound == true) end
+    if s.drownSound     ~= nil then setBuf(PASSOUT.drownSoundBuf, EVENT_CAP, s.drownSound) end
+    if s.drownSoundVol  ~= nil then PASSOUT.drownSoundVol[0] = math.max(0.0, math.min(3.0, tonumber(s.drownSoundVol) or 1.0)) end
+    if s.resetLift      ~= nil then DRIVER.lift[0]          = (s.resetLift == true) end
+    if s.resetLiftTime  ~= nil then DRIVER.liftTime[0]      = math.max(0.1, math.min(5.0, tonumber(s.resetLiftTime) or 1.0)) end
+    local H, R = SND.heart, SND.ring
+    if s.heartbeat      ~= nil then H.on[0]    = (s.heartbeat == true) end
+    if s.heartVol       ~= nil then H.vol[0]   = math.max(0.0, math.min(1.0, tonumber(s.heartVol) or 0.6)) end
+    if s.heartLen       ~= nil then H.len[0]   = math.max(1.0, math.min(20.0, tonumber(s.heartLen) or 6.0)) end
+    if s.heartRateStart ~= nil then H.rateA[0] = math.max(40.0, math.min(200.0, tonumber(s.heartRateStart) or 140.0)) end
+    if s.heartRateEnd   ~= nil then H.rateB[0] = math.max(40.0, math.min(200.0, tonumber(s.heartRateEnd) or 70.0)) end
+    if s.heartPulse     ~= nil then H.pulse[0] = (s.heartPulse == true) end
+    if s.heartPulseStr  ~= nil then H.str[0]   = math.max(0.05, math.min(1.0, tonumber(s.heartPulseStr) or 0.5)) end
+    if type(s.heartPulseColor) == "table" and #s.heartPulseColor >= 3 then
+        for i = 0, 2 do H.color[i] = im.Float(math.max(0.0, math.min(1.0, tonumber(s.heartPulseColor[i + 1]) or 0))) end
+    end
+    if s.tinnitus       ~= nil then R.on[0]    = (s.tinnitus == true) end
+    if s.tinnitusVol    ~= nil then R.vol[0]   = math.max(0.0, math.min(1.0, tonumber(s.tinnitusVol) or 0.4)) end   -- the cap: 1.0 = RING_MAX
+    if s.tinnitusLen    ~= nil then R.len[0]   = math.max(0.5, math.min(15.0, tonumber(s.tinnitusLen) or 3.0)) end
+    if s.tinnitusPitch  ~= nil then R.hz[0]    = math.max(1000.0, math.min(8000.0, tonumber(s.tinnitusPitch) or 3500.0)) end
+    -- ('tinnitusLate', 'tinnitusWake' and 'muffleStrength' keys from 1.0.6 test builds are ignored)
+    if s.tinnitusWhen   ~= nil then R.when[0]  = math.max(0, math.min(2, math.floor(tonumber(s.tinnitusWhen) or 0))) end
+    local U = SND.muf
+    if s.muffle         ~= nil then U.on[0]    = (s.muffle == true) end
+    if s.muffleTime     ~= nil then U.len[0]   = math.max(0.5, math.min(20.0, tonumber(s.muffleTime) or 4.0)) end
+    local F = SND.fx
+    if s.soundIntercom       ~= nil then SND.intercom[0]    = (s.soundIntercom == true) end
+    if s.soundFadeIn         ~= nil then F.crash.fin[0]     = (s.soundFadeIn == true) end
+    if s.soundFadeInDur      ~= nil then F.crash.finDur[0]  = math.max(0.1, math.min(10.0, tonumber(s.soundFadeInDur) or 1.0)) end
+    if s.flipSoundFadeIn     ~= nil then F.flip.fin[0]      = (s.flipSoundFadeIn == true) end
+    if s.flipSoundFadeInDur  ~= nil then F.flip.finDur[0]   = math.max(0.1, math.min(10.0, tonumber(s.flipSoundFadeInDur) or 1.0)) end
+    if s.flipSoundFade       ~= nil then F.flip.fout[0]     = (s.flipSoundFade == true) end
+    if s.flipSoundFadeDur    ~= nil then F.flip.foutDur[0]  = math.max(0.1, math.min(10.0, tonumber(s.flipSoundFadeDur) or 1.0)) end
+    if s.drownSoundFadeIn    ~= nil then F.drown.fin[0]     = (s.drownSoundFadeIn == true) end
+    if s.drownSoundFadeInDur ~= nil then F.drown.finDur[0]  = math.max(0.1, math.min(10.0, tonumber(s.drownSoundFadeInDur) or 1.0)) end
+    if s.drownSoundFade      ~= nil then F.drown.fout[0]    = (s.drownSoundFade == true) end
+    if s.drownSoundFadeDur   ~= nil then F.drown.foutDur[0] = math.max(0.1, math.min(10.0, tonumber(s.drownSoundFadeDur) or 1.0)) end
+    -- A file from before the pass-out and drowning sounds had their own fade-out (1.0.5 and
+    -- older) has the one Fade out setting: it goes for all three sounds, so fading out by
+    -- default (new in 1.0.6) changes nothing for a player who already has settings.
+    if s.soundFade ~= nil then
+        if s.flipSoundFade      == nil then F.flip.fout[0]     = F.crash.fout[0] end
+        if s.flipSoundFadeDur   == nil then F.flip.foutDur[0]  = F.crash.foutDur[0] end
+        if s.drownSoundFade     == nil then F.drown.fout[0]    = F.crash.fout[0] end
+        if s.drownSoundFadeDur  == nil then F.drown.foutDur[0] = F.crash.foutDur[0] end
+    end
     -- one-time migration: presets used to live in settings.json; move each to its own file
     -- in Presets/, then re-save settings.json (buildSettings no longer includes them, so the
     -- old `presets` key is dropped). Guarded on fileExists so it never clobbers a newer file.
@@ -536,6 +750,9 @@ local function loadSettings(sIn)
     pcall(function()
         local s = sIn or jsonReadFile(SETTINGS_PATH)
         if type(s) ~= "table" then return end
+        -- the window's view comes from settings.json only (a preset or Reset all to defaults never
+        -- changes it); a file without it is from before the views (1.0.5 or older): Advanced
+        if not sIn then UIAPPS.simple = (s.view == "simple") end
         if s.enabled   ~= nil then enabledPtr[0]   = (s.enabled == true) end
         if s.blackout  ~= nil then blackoutPtr[0]  = (s.blackout == true) end
         if s.duration  ~= nil then durationPtr[0]  = math.max(0.5, math.min(15.0, tonumber(s.duration) or 4.0)) end
@@ -599,6 +816,12 @@ local function loadSettings(sIn)
             for k, v in pairs(s.sections) do
                 if type(k) == "string" then sectionOpen[k] = (v == true) end
             end
+            -- renamed in 1.0.6: keeps the open/closed state 1.0.5 saved under the old name
+            local was = sectionOpen["Damage vignette (any crash)"]
+            if was ~= nil then
+                if sectionOpen["Damage flash (any crash)"] == nil then sectionOpen["Damage flash (any crash)"] = was end
+                sectionOpen["Damage vignette (any crash)"] = nil
+            end
         end
         loadSettings2(s)   -- vignette / damage-vignette / blur / window (split for the upvalue cap)
     end)
@@ -611,11 +834,14 @@ local function resetAllDefaults()
     saveSettings()
 end
 
--- Presets: snapshot the current EFFECT settings (no window/section/notice/presets keys)
--- under a name, then load/switch between them.
+-- Presets: snapshot the current EFFECT settings under a name, then load/switch between them.
+-- Never in a preset: the window's own state (open, sections, the notice, the view) and your
+-- own setup: Enabled, the three window options at the top and the intercom switch, so a preset
+-- someone else made can't switch the mod off or move your death sounds to the intercom.
 local function capturePreset()
     local t = buildSettings()
-    t.presets = nil; t.windowOpen = nil; t.sections = nil; t.noticeSeen = nil
+    t.presets = nil; t.windowOpen = nil; t.sections = nil; t.noticeSeen = nil; t.view = nil
+    t.enabled = nil; t.hideUI = nil; t.hideUiApps = nil; t.forceCefUi = nil; t.soundIntercom = nil
     return t
 end
 local function savePreset(name)
@@ -623,11 +849,23 @@ local function savePreset(name)
     if name == "" then return end
     ensurePresetDir()
     pcall(function() jsonWriteFile(presetPath(name), capturePreset(), true) end)
+    UIAPPS.note = nil
     refreshPresets()
 end
 local function loadPreset(name)
-    local p = presets[name]
-    if type(p) ~= "table" then return end
+    -- the file is read only now: one that isn't valid JSON (half-copied, a typo) says so under
+    -- the presets dropdown, and the game logs its two lines about it just this once
+    local p
+    if presets[name] then pcall(function() p = jsonReadFile(presets[name]) end) end
+    if type(p) ~= "table" then
+        UIAPPS.note, UIAPPS.noteFor = "Couldn't read this preset: " .. tostring(name), name
+        return
+    end
+    UIAPPS.note = nil
+    -- a preset saved before 1.0.6 still has your own setup in it: that stays as you have it. So
+    -- does the window's own state, which only a settings.json copied in as a preset has.
+    p.enabled = nil; p.hideUI = nil; p.hideUiApps = nil; p.forceCefUi = nil; p.soundIntercom = nil
+    p.windowOpen = nil; p.sections = nil; p.noticeSeen = nil
     loadSettings(p)     -- applies the preset's effect settings; leaves window/etc. alone
     saveSettings()
 end
@@ -646,7 +884,9 @@ local OVERLAY_JS = [==[
   if(window.__DeathScreen) return;
   var ds = window.__DeathScreen = {};
   var overlay=null, vig=null, txt=null, sub=null, inj=null, dmgVig=null, timers=[], toastEl=null, toastT=null, warmEl=null;
-  function clearTimers(){ for(var i=0;i<timers.length;i++){clearTimeout(timers[i]);} timers=[]; }
+  /* outT = a timed blackout's fade-out timers, kept apart so ds.hold() can cancel just those */
+  var outT=[];
+  function clearTimers(){ for(var i=0;i<timers.length;i++){clearTimeout(timers[i]);} timers=[]; for(var j=0;j<outT.length;j++){clearTimeout(outT[j]);} outT=[]; }
   function hexRgba(h,a){ h=(''+h).replace('#',''); if(h.length===3){h=h[0]+h[0]+h[1]+h[1]+h[2]+h[2];} var n=parseInt(h,16)||0; return 'rgba('+((n>>16)&255)+','+((n>>8)&255)+','+(n&255)+','+a+')'; }
   function ensure(){
     /* damage vignette lives BELOW the blackout overlay and independent of it */
@@ -770,7 +1010,7 @@ local OVERLAY_JS = [==[
       var visStart=vdelay+(o.vigFadeInMs||0), visEnd=fadeIn+hold;
       var vfoutMs=Math.min((o.vigFadeOutMs==null?0:o.vigFadeOutMs), Math.max(0, visEnd-visStart));
       /* a held passout keeps the vignette up until ds.release(); only auto-fade it for a timed blackout */
-      if(!o.hold){ timers.push(setTimeout(function(){ vig.style.transition='opacity '+(vfoutMs/1000)+'s ease'; vig.style.opacity='0'; }, visEnd-vfoutMs)); }
+      if(!o.hold){ outT.push(setTimeout(function(){ vig.style.transition='opacity '+(vfoutMs/1000)+'s ease'; vig.style.opacity='0'; }, visEnd-vfoutMs)); }
     }
     if(o.text||o.sub){
       var delay=fadeIn+(o.textDelayMs==null?260:o.textDelayMs);  /* GTA-style beat after black */
@@ -784,7 +1024,7 @@ local OVERLAY_JS = [==[
     /* o.hold = keep the black up indefinitely (passed-out upside down); ds.release()
        ends it. Otherwise schedule the normal auto fade-out. */
     if(!o.hold){
-      timers.push(setTimeout(function(){
+      outT.push(setTimeout(function(){
         overlay.style.transition='opacity '+(fadeOut/1000)+'s ease';
         overlay.style.opacity='0';   /* vignette already handled its own fade-out above */
         txt.style.opacity='0'; sub.style.opacity='0'; inj.style.opacity='0';
@@ -836,10 +1076,22 @@ local OVERLAY_JS = [==[
     var fo=(fadeOutMs==null?900:fadeOutMs)/1000;
     if(overlay){ overlay.style.transition='opacity '+fo+'s ease'; overlay.style.opacity='0'; }
     if(vig){ vig.style.transition='opacity '+fo+'s ease'; vig.style.opacity='0'; }
-    if(txt)txt.style.opacity='0'; if(sub)sub.style.opacity='0';
+    if(txt)txt.style.opacity='0'; if(sub)sub.style.opacity='0'; if(inj)inj.style.opacity='0';
   };
-  ds.hide=function(){ clearTimers(); if(overlay){ overlay.style.opacity='0';
-    if(vig)vig.style.opacity='0'; if(txt)txt.style.opacity='0'; if(sub)sub.style.opacity='0'; } };
+  /* keep a TIMED blackout up (it became the drowning blackout): cancel its fade-out, and
+     if that already began, bring the black (and vignette) back; ds.release() ends it */
+  ds.hold=function(){
+    for(var i=0;i<outT.length;i++){clearTimeout(outT[i]);} outT=[];
+    if(overlay){ overlay.style.transition='opacity .3s linear'; overlay.style.opacity='1'; }
+    if(vig&&vig.style.background){ vig.style.transition='opacity .3s ease'; vig.style.opacity='1'; }
+  };
+  /* clear it (reset / recover, level end): ms > 0 = lift the black over ms (the message and
+     vignette go with it), otherwise at once. Sets its own speed: without that the black
+     kept the last fade's (a drowning's 3 s fade to black made a reset lift slowly). */
+  ds.hide=function(ms){ clearTimers(); if(!overlay) return;
+    if(ms>0){ overlay.style.transition='opacity '+(ms/1000)+'s ease'; overlay.style.opacity='0'; return; }
+    overlay.style.transition='none'; overlay.style.opacity='0';
+    if(vig)vig.style.opacity='0'; if(txt)txt.style.opacity='0'; if(sub)sub.style.opacity='0'; };
   /* Damage vignette animates entirely in the browser at 60fps so it never steps
      in chunks. Both the opacity and the reach (radius) ease in and out; because
      the radius grows from the edge inward and recedes back out, the OUTER edges
@@ -891,6 +1143,211 @@ local OVERLAY_JS = [==[
     if(!D.raf){ D.last=0; D.raf=requestAnimationFrame(dmgTick); }
   };
   ds.clearDamage=function(){ D.op=0;D.opT=0;D.cov=0;D.covT=0; if(dmgVig) dmgVig.style.opacity='0'; };
+  /* Heartbeat + tinnitus, made live with the browser's own audio (WebAudio): no sound files.
+     GE says when and how loud (its volume setting x the player's Master volume); this only
+     plays it. Each sound has its own output gain (s.g), so a new one or ds.quiet() fades just
+     that one out. The heartbeat also pulses the screen edges with each beat, on a layer above
+     the blackout, so the first beats show while the black is still lifting. */
+  var H={ctx:null,hb:null,ring:null,pt:[],pulse:null};
+  function audioCtx(){
+    var AC=window.AudioContext||window.webkitAudioContext;
+    if(!AC) return null;
+    try{
+      if(!H.ctx||H.ctx.state==='closed'){ H.ctx=new AC(); }
+      if(H.ctx.state==='suspended'&&H.ctx.resume){ H.ctx.resume(); }
+    }catch(e){ return null; }
+    return H.ctx;
+  }
+  function newSound(ctx,vol){
+    var s={ctx:ctx,g:ctx.createGain(),o:[]};
+    s.g.gain.value=vol; s.g.connect(ctx.destination);
+    return s;
+  }
+  /* one thump: a sine sweeping f0 -> f1 Hz, up to amp in 10 ms, gone again at t+dur */
+  function thump(s,t,f0,f1,amp,dur){
+    var c=s.ctx, o=c.createOscillator(), g=c.createGain();
+    o.type='sine';
+    o.frequency.setValueAtTime(f0,t);
+    o.frequency.exponentialRampToValueAtTime(f1,t+dur);
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.linearRampToValueAtTime(amp,t+0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    o.connect(g); g.connect(s.g);
+    o.start(t); o.stop(t+dur+0.05);
+    s.o.push(o);
+  }
+  /* fade one sound out over ms (no click), then stop it */
+  function fadeOff(s,ms){
+    if(!s) return;
+    try{
+      var t=s.ctx.currentTime, end=t+Math.max(0.03,(ms||0)/1000);
+      s.g.gain.cancelScheduledValues(t);
+      s.g.gain.setValueAtTime(s.g.gain.value,t);
+      s.g.gain.linearRampToValueAtTime(0,end);
+      for(var i=0;i<s.o.length;i++){ try{ s.o[i].stop(end+0.02); }catch(e){} }
+    }catch(e){}
+  }
+  function edgeLayer(color){
+    if(!H.pulse||!document.body.contains(H.pulse)){
+      H.pulse=document.createElement('div'); H.pulse.id='dsPulse';
+      H.pulse.style.cssText='position:fixed;left:0;top:0;width:100vw;height:100vh;'
+        +'pointer-events:none;opacity:0;z-index:2147483602;';
+      document.body.appendChild(H.pulse);
+    }
+    /* edgeless: clear in the middle, easing (smoothstep) to full colour in the corners */
+    var parts=[hexRgba(color,0)+' 45%'];
+    for(var i=1;i<=8;i++){ var f=i/8, a=f*f*(3-2*f); parts.push(hexRgba(color,a.toFixed(3))+' '+(45+f*55).toFixed(1)+'%'); }
+    H.pulse.style.background='radial-gradient(ellipse at center, '+parts.join(', ')+')';
+    return H.pulse;
+  }
+  function stopPulses(ms){
+    for(var i=0;i<H.pt.length;i++){ clearTimeout(H.pt[i]); } H.pt=[];
+    if(H.pulse){ H.pulse.style.transition='opacity '+((ms||0)/1000)+'s ease'; H.pulse.style.opacity='0'; }
+  }
+  /* o: vol (0..1, Master included), ms (how long), a / b (beats per minute at first / by the
+     end), pulse (edges on/off), color, str (how strongly the edges pulse). A new heartbeat
+     replaces one still going. */
+  ds.heart=function(o){
+    o=o||{};
+    if(H.hb){ fadeOff(H.hb,80); H.hb=null; }
+    stopPulses(0);
+    var len=Math.max(0.5,(o.ms==null?6000:o.ms)/1000);
+    var a=Math.max(20,o.a||140), b=Math.max(20,o.b||70);
+    var beats=[], t=0;
+    while(t<len && beats.length<400){
+      var f=t/len, e=(f<0.4)?1:1-(f-0.4)/0.6;   /* full, then fading out over the last 60% */
+      e=e*e*(3-2*e);                            /* (eased, no sudden drop) */
+      var iv=60/(a+(b-a)*f);                    /* the rate goes evenly from a to b */
+      beats.push({t:t,e:e,gap:Math.min(0.27,0.42*iv)});   /* gap = lub to dub, shorter when it races */
+      t+=iv;
+    }
+    var vol=(o.vol==null?0.6:o.vol), ctx=(vol>0)?audioCtx():null;
+    if(ctx){
+      var s=H.hb=newSound(ctx,Math.min(1,vol)), t0=ctx.currentTime+0.05;
+      beats.forEach(function(bt){
+        if(bt.e<0.02) return;
+        /* lub (louder, lower) then dub, each with its 2nd harmonic so small speakers carry it */
+        thump(s,t0+bt.t,110,45,0.65*bt.e,0.16); thump(s,t0+bt.t,220,90,0.23*bt.e,0.16);
+        thump(s,t0+bt.t+bt.gap,120,50,0.45*bt.e,0.13); thump(s,t0+bt.t+bt.gap,240,100,0.16*bt.e,0.13);
+      });
+    }
+    if(o.pulse){
+      var p=edgeLayer(o.color||'#990505'), str=(o.str==null?0.5:o.str);
+      beats.forEach(function(bt){
+        if(bt.e<0.02) return;
+        H.pt.push(setTimeout(function(){
+          p.style.transition='opacity .07s ease-out'; p.style.opacity=(str*bt.e).toFixed(3);
+          H.pt.push(setTimeout(function(){ p.style.transition='opacity .45s ease-in'; p.style.opacity='0'; },90));
+        },50+bt.t*1000));
+      });
+    }
+  };
+  /* o: amp (Master included; capped here as well, so it can never be loud: 0.1, or 0.25 with
+     loud = 'Cut game sound' is off, so it rings over the game sound), ms, hz.
+     A steady ring: in quickly, holds a moment, then fades away. */
+  ds.ring=function(o){
+    o=o||{};
+    if(H.ring){ fadeOff(H.ring,80); H.ring=null; }
+    var amp=Math.min(o.loud?0.25:0.1,(o.amp==null?0.04:o.amp)), ctx=(amp>0)?audioCtx():null;
+    if(!ctx) return;
+    var len=Math.max(0.3,(o.ms==null?3000:o.ms)/1000), t=ctx.currentTime+0.02;
+    var s=H.ring=newSound(ctx,1), osc=ctx.createOscillator(), g=ctx.createGain();
+    osc.type='sine'; osc.frequency.setValueAtTime(o.hz||3500,t);
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.exponentialRampToValueAtTime(amp,t+Math.min(0.15,len*0.2));
+    g.gain.setValueAtTime(amp,t+len*0.3);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+len);
+    osc.connect(g); g.connect(s.g); osc.start(t); osc.stop(t+len+0.05);
+    s.o.push(osc);
+  };
+  /* stop both, fading over ms (a new blackout, a reset), and the edge pulses with them.
+     The death sound isn't one of them: it has its own stop (ds.stopSound). */
+  ds.quiet=function(ms){
+    if(H.hb){ fadeOff(H.hb,ms); H.hb=null; }
+    if(H.ring){ fadeOff(H.ring,ms); H.ring=null; }
+    stopPulses(ms);
+  };
+  /* Death sounds: the player's own sound files, through the same audio as the heartbeat (so
+     the game's volume channels and 'Cut game sound' don't reach them). GE Lua names the files
+     that can play (ds.preload), so they're loaded and decoded before a crash; ds.sound plays
+     one with its own volume (Master included) and fades. A file that can't be loaded or
+     decoded, or audio that won't start, is reported to GE Lua (DeathScreen.soundFailed), which
+     then plays it on the game's intercom. Kept apart from the heartbeat and ringing: their
+     ds.quiet() never stops it, and ds.stopSound() never stops them. */
+  var S={buf:{},wait:{},tok:null,cur:null};
+  function sndErr(e){ return String((e&&e.message)||e||'error').replace(/[^\w .,:()\/-]/g,'?').slice(0,120); }
+  function soundFailed(id,why){
+    try{ bngApi.engineLua('DeathScreen.soundFailed('+(Math.floor(+id)||0)+',"'+sndErr(why)+'")'); }catch(e){}
+  }
+  /* url -> cb(err, AudioBuffer): decoded once, then kept */
+  function loadSound(url,cb){
+    if(S.buf[url]){ cb(null,S.buf[url]); return; }
+    if(S.wait[url]){ S.wait[url].push(cb); return; }
+    var waiting=S.wait[url]=[cb], ended=false;
+    function done(err,b){
+      if(ended) return; ended=true;
+      if(S.wait[url]===waiting) delete S.wait[url];
+      if(b) S.buf[url]=b;
+      for(var i=0;i<waiting.length;i++){ try{ waiting[i](err,b); }catch(e){} }
+    }
+    var ctx=audioCtx();
+    if(!ctx){ done('no WebAudio in the page'); return; }
+    if(!window.fetch){ done('no fetch in the page'); return; }
+    try{
+      /* (encodeURI leaves a '#' alone, which Windows allows in a file name: it would end the path) */
+      fetch(encodeURI(url).replace(/#/g,'%23')).then(function(r){
+        if(!r.ok) throw new Error('HTTP '+r.status);
+        return r.arrayBuffer();
+      }).then(function(ab){
+        if(!ab||!ab.byteLength) throw new Error('the file is empty');
+        var p=ctx.decodeAudioData(ab,function(b){ done(null,b); },function(e){ done('could not decode it: '+sndErr(e)); });
+        if(p&&p.then){ p.then(function(b){ done(null,b); },function(e){ done('could not decode it: '+sndErr(e)); }); }
+      }).catch(function(e){ done('could not load it: '+sndErr(e)); });
+    }catch(e){ done('could not load it: '+sndErr(e)); }
+  }
+  /* keep these files loaded (the ones that can play now), forget the rest */
+  ds.preload=function(urls){
+    urls=urls||[]; var keep={}, i;
+    for(i=0;i<urls.length;i++){ keep[urls[i]]=1; }
+    for(var k in S.buf){ if(!keep[k]) delete S.buf[k]; }
+    for(i=0;i<urls.length;i++){ loadSound(urls[i],function(){}); }
+  };
+  /* o: id (sent back if it fails), url, vol (0..3, Master included), fin / fout = seconds it
+     fades in from silence at the start / out to silence at its end (0 = none). The fade-out
+     never takes more than the last half, so a short sound like a gunshot keeps its punch.
+     A new sound replaces one still playing. */
+  ds.sound=function(o){
+    o=o||{}; ds.stopSound(30);
+    var tok=S.tok={};
+    loadSound(o.url,function(err,b){
+      if(S.tok!==tok) return;                /* stopped, or another sound took its place */
+      S.tok=null;
+      var ctx=err?null:audioCtx();
+      if(!ctx||!b){ soundFailed(o.id,err||'no WebAudio in the page'); return; }
+      var d=b.duration, v=Math.max(0,(o.vol==null?1:o.vol)), t=ctx.currentTime+0.02;
+      var fi=Math.min(Math.max(0,o.fin||0),d), fo=Math.min(Math.max(0,o.fout||0),d/2);
+      var s=S.cur=newSound(ctx,1), src=ctx.createBufferSource(), g=ctx.createGain();
+      src.buffer=b;
+      if(fi>0){ g.gain.setValueAtTime(0,t); g.gain.linearRampToValueAtTime(v,t+fi); }
+      else{ g.gain.setValueAtTime(v,t); }
+      if(fo>0){ g.gain.setValueAtTime(v,t+Math.max(fi,d-fo)); g.gain.linearRampToValueAtTime(0,t+d); }
+      src.connect(g); g.connect(s.g); src.start(t);
+      s.o.push(src);
+      src.onended=function(){ if(S.cur===s) S.cur=null; };
+      /* the page's audio may be paused (the browser waits for a click in the page): give it
+         half a second to start, then hand the sound to GE Lua for the intercom */
+      if(ctx.state!=='running'){
+        setTimeout(function(){
+          if(S.cur===s&&ctx.state!=='running'){ ds.stopSound(0); soundFailed(o.id,'the page audio is paused'); }
+        },500);
+      }
+    });
+  };
+  /* stop the death sound (a reset, or the next sound), fading over ms so it doesn't click */
+  ds.stopSound=function(ms){
+    S.tok=null;
+    if(S.cur){ fadeOff(S.cur,ms); S.cur=null; }
+  };
   ds.toast=function(msg,color,ms){
     if(!toastEl){
       toastEl=document.createElement('div'); toastEl.id='dsToast';
@@ -906,14 +1363,18 @@ local OVERLAY_JS = [==[
     if(toastT)clearTimeout(toastT);
     toastT=setTimeout(function(){toastEl.style.opacity='0';},(ms||1600));
   };
-  /* full cleanup when the mod is disabled/unloaded: stop the animation loop, remove
-     every element we added, and drop the global so a re-enable re-injects cleanly */
+  /* full cleanup when the mod is disabled/unloaded: stop the animation loop, any
+     heartbeat/ringing and the death sound (and close their audio), remove every element we
+     added, and drop the global so a re-enable re-injects cleanly */
   ds.teardown=function(){
     clearTimers();
+    ds.quiet(0);
+    ds.stopSound(0); S.buf={}; S.wait={};
+    if(H.ctx){ try{ var cp=H.ctx.close(); if(cp&&cp.catch){ cp.catch(function(){}); } }catch(e){} H.ctx=null; }
     if(D.raf){ cancelAnimationFrame(D.raf); D.raf=0; }
     if(toastT){ clearTimeout(toastT); toastT=0; }
-    [overlay,dmgVig,toastEl,warmEl].forEach(function(el){ if(el&&el.parentNode){ el.parentNode.removeChild(el); } });
-    overlay=vig=txt=sub=inj=dmgVig=toastEl=warmEl=null;
+    [overlay,dmgVig,toastEl,warmEl,H.pulse].forEach(function(el){ if(el&&el.parentNode){ el.parentNode.removeChild(el); } });
+    overlay=vig=txt=sub=inj=dmgVig=toastEl=warmEl=H.pulse=null;
     try{ delete window.__DeathScreen; }catch(e){ window.__DeathScreen=null; }
   };
 })();
@@ -929,6 +1390,7 @@ local function installUI(force)
             uiInstalled = true
         end
     end)
+    if uiInstalled then SND.preload() end   -- a new page: load the death sounds ahead (only sent when needed)
 end
 
 -- Escape a Lua string into a JS single-quoted literal.
@@ -990,8 +1452,9 @@ local dmgVigWasOn = false  -- so we clear the effect once when it's turned off
 -- touch 'Gui'/'Ui' or 'Master' (the parent) -- our death sound is an 'AudioGui'
 -- playOnce, and muting Master would kill it too, so we mute the children.
 --
--- 'Other' and 'Intercom' are special: the player's own sound FILE plays through the
--- Intercom (see playDeathSound), so muting it would silence that death sound -- the
+-- 'Other' and 'Intercom' are special: the player's own sound FILE can play through the
+-- Intercom (see playDeathSound: "Play on the game's intercom", or a file the UI page
+-- couldn't play), so muting it would silence that death sound -- the
 -- exact "custom sounds get cut" bug. Other is left on with it (files streamed through
 -- Other before 0.40; a cut that mutes Other too hasn't been tried with the intercom).
 -- So we mute them only when NO custom file is the sound (kills the post-crash
@@ -1007,23 +1470,35 @@ local MUTE_CHANNELS = {
 }
 local soundCutActive = false
 local savedVolumes = {}
-local function muteGame(soundEv)
-    if soundCutActive then return end
+-- fadeOut = seconds to fade the sound out instead of cutting it at once (onUpdate runs it);
+-- to = cut it at once only down to this much of its volume (muffled hearing's drop), not to 0
+local function muteGame(soundEv, fadeOut, to)
+    local fading = fadeOut and fadeOut > 0
+    SND.outT = 0
     pcall(function()
         if Engine and Engine.Audio then
+            -- still coming back from the last blackout (a reset's smooth lift, a pass-out's
+            -- swell): put the player's volumes back first, so those are what gets saved
+            if soundCutActive then
+                for ch, v in pairs(savedVolumes) do Engine.Audio.setChannelVolume(ch, v) end
+                soundCutActive = false
+            end
             savedVolumes = {}
             -- keep Other + Intercom alive when the sound about to play is the player's
-            -- own FILE (not an "event:" FMOD event), since files play through those.
+            -- own FILE (not an "event:" FMOD event), since a file can play through those
+            -- (on the intercom, or when the UI page can't play it).
             -- The caller passes the exact sound (main death sound, or the pass-out one).
             local ev = soundEv or (soundPtr[0] and ffi.string(soundEventBuf) or "")
             local keepFile = ev ~= "" and ev:sub(1, 6) ~= "event:"
             for _, ch in ipairs(MUTE_CHANNELS) do
                 if not (keepFile and (ch == "AudioChannelOther" or ch == "AudioChannelIntercom")) then
                     savedVolumes[ch] = Engine.Audio.getChannelVolume(ch, false)
-                    Engine.Audio.setChannelVolume(ch, 0.0)
+                    if not fading then Engine.Audio.setChannelVolume(ch, to and savedVolumes[ch] * to or 0.0) end
                 end
             end
             soundCutActive = true
+            SND.level = fading and 1 or (to or 0)
+            if fading then SND.outT, SND.outDur = fadeOut, fadeOut end
         end
     end)
 end
@@ -1039,12 +1514,14 @@ local function unmuteGame()
         end
     end)
     soundCutActive = false
+    SND.level = 1
 end
 -- set the muted channels to `scale` (0..1) of their saved volume -- used to SWELL
 -- the game audio back in over time instead of snapping it on. Keeps soundCutActive
 -- true (still "cut") until the fade finishes and unmuteGame() finalises it.
 local function setGameVolumeScale(scale)
     if not soundCutActive then return end
+    SND.level = scale
     pcall(function()
         if Engine and Engine.Audio then
             for _, ch in ipairs(MUTE_CHANNELS) do
@@ -1178,10 +1655,32 @@ end
 local soundBackTimer = 0    -- >0: seconds until game audio returns while still black (senses-before-vision)
 local soundBackFadeTimer = 0 -- >0: seconds left in the swell-back-in of the game audio
 local soundBackFadeDur = 0   -- total length of that swell (for the progress ratio)
+-- Bring the cut game sound back over `dur` seconds, starting from wherever it is now (a
+-- fade-out may be part-way, or a swell already running); no dur (or 0) = at once. Stops a
+-- fade-out that's still running. Nothing cut = nothing to do.
+-- sq = muffled hearing's way back: the volume is the swell's progress squared, so it stays
+-- quiet a while, then rises faster (its start is then the progress at this level, its root).
+SND.back = function(dur, sq)
+    SND.outT = 0
+    SND.sq = sq and true or false
+    if dur and dur > 0 and soundCutActive and SND.level < 1 then
+        local from = sq and math.sqrt(math.max(0, SND.level)) or SND.level
+        soundBackFadeDur = dur / (1 - from)   -- the swell in onUpdate then takes `dur` from this level to full
+        soundBackFadeTimer = dur
+    else
+        soundBackFadeTimer = 0
+        unmuteGame()
+    end
+end
 -- Cut a playing sting short (e.g. the player resets mid-playback). A built-in event
--- sting is an SFX source (SND.id); a custom file plays on the intercom (SND.ic).
+-- sting is an SFX source (SND.id); a custom file plays in the UI page (SND.web) or on the
+-- intercom (SND.ic).
 local function stopDeathSound()
     SND.fadeT = 0
+    if SND.web then
+        SND.web = nil   -- so a late "it failed" from the page doesn't start it on the intercom either
+        SND.js("stopSound(50)")
+    end
     if SND.ic then
         local ch = SND.ic
         SND.ic = nil
@@ -1270,18 +1769,65 @@ SND.pick = function(label, buf, blankLabel)
     return changed
 end
 
+-- A resolved sound file -> the address the UI page loads it from (the game's own UI loads
+-- files outside /ui/ the same way, root-relative: getURL('/licenses.txt')).
+SND.url = function(src)
+    return "/" .. (src:gsub("^/+", ""))
+end
+-- Tell the UI page which sound files can play right now (Death sound on, not on the
+-- intercom; the pass-out / drowning ones only if those can play a sound), so it loads and
+-- decodes them before a crash: decoding the first one took 235 ms in the 0.40.6 test, which
+-- would make the sting late. Sent only when that list changes (preKey; "" for a new page).
+SND.preload = function()
+    if not uiInstalled then return end
+    local urls, seen = {}, {}
+    if soundPtr[0] and not SND.intercom[0] then
+        local main = ffi.string(soundEventBuf)
+        local names = { main }
+        if PASSOUT.on[0] and PASSOUT.playSound[0] then names[#names + 1] = ffi.string(PASSOUT.soundBuf) end
+        if PASSOUT.drown[0] and PASSOUT.drownPlaySound[0] then names[#names + 1] = ffi.string(PASSOUT.drownSoundBuf) end
+        for _, name in ipairs(names) do   -- (a blank one, "(same as Death sound)", is skipped: it's the first)
+            local src = SND.isFile(name) and SND.resolve(name)
+            local url = src and jsStr(SND.url(src))
+            if url and not seen[url] then seen[url] = true; urls[#urls + 1] = url end
+        end
+    end
+    local key = table.concat(urls, ",")
+    if key == SND.preKey then return end
+    SND.preKey = key
+    SND.js("preload([" .. key .. "])")
+end
+-- The UI page couldn't load, decode or start a sound file (ds.sound calls this through
+-- bngApi.engineLua): play it on the game's intercom instead, and say why in the log. Only
+-- for the sound still meant to play: not one stopped by a reset or replaced by the next.
+SND.failed = function(id, why)
+    local w = SND.web
+    if not (w and w.id == tonumber(id)) then return end
+    SND.web = nil
+    log('W', "DeathScreen", "Death sound " .. w.name .. " couldn't play through the UI audio (" ..
+        tostring(why or "no reason given") .. "), so it plays on the game's intercom instead.")
+    pcall(function()
+        local ch = Engine.Audio.intercomPlayPacenote({ filename = w.src })
+        SND.ic = (type(ch) == "number") and ch or nil
+    end)
+end
+
 -- Death sting. The sound setting is one of two things:
 --   1. The player's own audio FILE (picked from the sounds folder, e.g. "hit.ogg").
---      Played through the game's intercom (Engine.Audio.intercomPlayPacenote, the
---      same call the rally co-driver and the rally editor's custom clips use). Since
---      0.40 that is the only way a loose file plays: playOnce accepts it and stays
---      silent. The intercom has no volume/fade of its own, so a file plays at the
---      game's Intercom volume (Options > Audio). muteGame() leaves the Intercom (and
---      Other) unmuted so a cut never silences it.
+--      Played by the game's UI page (ds.sound in OVERLAY_JS: the browser's own audio,
+--      like the heartbeat), with this kind's own volume and fades, times the player's
+--      Master volume. 'Cut game sound' can't reach it. With SND.intercom ticked, or if
+--      the page can't play it (SND.failed), it plays through the game's intercom
+--      instead (Engine.Audio.intercomPlayPacenote, the same call the rally co-driver
+--      uses; since 0.40 the only way FMOD plays a loose file: playOnce accepts it and
+--      stays silent). The intercom has no volume/fade of its own, so there a file plays
+--      at the game's Intercom volume (Options > Audio). muteGame() leaves the Intercom
+--      (and Other) unmuted for a file, so a cut never silences that either.
 --   2. A built-in FMOD event ("event:>UI>..." plays 2D on the never-muted Gui
 --      channel; any other "event:..." is a vehicle sound, played on the vehicle's
 --      reference node and muted by the cut like other game sounds).
-local function playDeathSound(ev, vol)
+-- kind = "crash" (default), "flip" (pass-out) or "drown": whose fades a file gets.
+local function playDeathSound(ev, vol, kind)
     pcall(function()
         ev = ev or ffi.string(soundEventBuf)   -- caller can pass a specific sound (e.g. the pass-out one)
         if ev == "" then return end
@@ -1309,6 +1855,20 @@ local function playDeathSound(ev, vol)
                 return
             end
             stopDeathSound()   -- cut any still-playing sting first
+            if not SND.intercom[0] then
+                installUI()
+                if uiInstalled then
+                    local fx = SND.fx[kind] or SND.fx.crash
+                    SND.seq = SND.seq + 1
+                    SND.web = { id = SND.seq, src = src, name = ev }
+                    SND.js(string.format("sound({id:%d,url:%s,vol:%.3f,fin:%.2f,fout:%.2f})",
+                        SND.seq, jsStr(SND.url(src)), math.max(0, vol) * SND.master(),
+                        fx.fin[0] and fx.finDur[0] or 0, fx.fout[0] and fx.foutDur[0] or 0))
+                    return
+                end
+                log('W', "DeathScreen", "Death sound " .. ev ..
+                    ": the game's UI page isn't there, so it plays on the game's intercom instead.")
+            end
             local ch = Engine.Audio.intercomPlayPacenote({ filename = src })
             SND.ic = (type(ch) == "number") and ch or nil
             return
@@ -1318,16 +1878,173 @@ local function playDeathSound(ev, vol)
         SND.id = sfx and sfx.sourceId or nil
         -- optional fade-out: schedule a faded :stop() near the sound's natural end
         -- so it eases out instead of cutting off. sfx.len is in seconds (same field
-        -- ambientSound.lua uses).
+        -- ambientSound.lua uses). Never more than its last half, like a file's.
         if SND.id and soundFadePtr[0] then
             local len = sfx and tonumber(sfx.len)
-            local fadeDur = soundFadeDurPtr[0]
+            local fadeDur = math.min(soundFadeDurPtr[0], (len or 0) / 2)
             if len and len > 0 and len < 3600 and len > fadeDur + 0.05 then
                 SND.fadeT   = len - fadeDur
                 SND.fadeAmt = fadeDur
             end
         end
     end)
+end
+
+-- Heartbeat + tinnitus (settings: SND.heart / SND.ring). GE decides when and how loud; the
+-- UI page (ds.heart / ds.ring / ds.quiet in OVERLAY_JS) makes the sound and the edge pulse.
+-- SND.live = one of them may still be playing, so a stop is only sent then.
+-- The player's own Master volume (Options > Audio), 0..1. It's the setting itself, which a
+-- sound cut never changes (ours only mutes the channels under Master), so a heartbeat while
+-- the game sound is cut still plays at the player's level. Can't read it: full.
+SND.master = function()
+    local ok, v = pcall(function() return settings.getValue('AudioMasterVol') end)
+    v = ok and tonumber(v) or 1
+    return math.max(0, math.min(1, v))
+end
+SND.js = function(call)
+    pcall(function() be:executeJS("window.__DeathScreen && window.__DeathScreen." .. call .. ";") end)
+end
+SND.heartNow = function()
+    installUI()
+    if not uiInstalled then return end
+    local H = SND.heart
+    SND.live = true
+    SND.js(string.format("heart({vol:%.3f,ms:%d,a:%.1f,b:%.1f,pulse:%s,color:%s,str:%.3f})",
+        math.max(0, math.min(1, H.vol[0])) * SND.master(), math.floor(H.len[0] * 1000 + 0.5),
+        H.rateA[0], H.rateB[0], H.pulse[0] and "true" or "false", jsStr(hexOf(H.color)), H.str[0]))
+end
+-- wake = ringing as you come to (When it rings): the game sound is back by then, or about to
+-- be, so it rings over it, as loud as with Cut game sound off
+SND.ringNow = function(wake)
+    installUI()
+    if not uiInstalled then return end
+    local R = SND.ring
+    local loud = wake or not soundCutPtr[0]   -- the game sound isn't cut: it rings over it
+    SND.live = true
+    SND.js(string.format("ring({amp:%.4f,ms:%d,hz:%.0f,loud:%s})",
+        math.max(0, math.min(1, R.vol[0])) * SND.RING_MAX * (loud and SND.RING_LOUD or 1) * SND.master(),
+        math.floor(R.len[0] * 1000 + 0.5), R.hz[0], loud and "true" or "false"))
+end
+-- Stop both, fading over `sec` (default 0.1 s, so they don't click), and forget a heartbeat
+-- still waiting for the black to lift (a reset ends the blackout without coming to).
+SND.hush = function(sec)
+    SND.wake, SND.ringWake = false, false
+    if not SND.live then return end
+    SND.live = false
+    SND.js("quiet(" .. math.floor((sec or 0.1) * 1000 + 0.5) .. ")")
+end
+-- A blackout starts: what's still playing from the last one fades out with the screen, the
+-- heartbeat waits for you to come to, a crash's ringing starts now and/or as you come to
+-- (When it rings; without Muffled hearing always now), and the game sound goes muffled.
+-- held = passing out or drowning: no ringing. cut = this blackout cuts the game sound.
+SND.onBlackout = function(held, fade, cut)
+    SND.hush(fade)
+    SND.wake = true
+    local R = SND.ring
+    if not held and R.on[0] then
+        local when = SND.muf.on[0] and R.when[0] or 0
+        if when ~= 1 then SND.ringNow() end          -- at the crash (or both)
+        if when ~= 0 then SND.ringWake = true end    -- as you come to (or both)
+    end
+    SND.muf.start(cut)
+end
+-- You come to: the black starts lifting (onUpdate) or a held blackout is released
+-- (releasePassout). Once per blackout; the settings as they are at that moment.
+SND.onWake = function()
+    if SND.muf.phase == "hold" then SND.muf.back() end   -- muffled hearing: the sound starts coming back now (unless it already is)
+    if not SND.wake then return end
+    SND.wake = false
+    if SND.heart.on[0] then SND.heartNow() end
+    if SND.ringWake then SND.ringWake = false; SND.ringNow(true) end
+end
+
+-- Muffled hearing (settings: SND.muf). It uses the game's own inside-the-car sound filter, the
+-- one its driver's view uses: the game's core_sounds sends the sound engine the global value
+-- "g_CamOnboard" every other frame, worked out from the camera (0 outside the car, 1 in the
+-- driver's view). While a muffle runs we send it every frame, after core_sounds
+-- (M.dependencies), as the larger of the game's own value and 1, so the driver's view is
+-- never less muffled than the game has it. Once it's over we stop sending, and the game's next
+-- update puts its own value back. The filter is only on or off (in-game, 0.5 sounds like 1.0,
+-- and easing the value down stays muffled, then jumps back), so it switches off in one go,
+-- while the game sound is still quiet on its way back (at AT of its volume, where the change
+-- isn't heard; a quick dip in the volume around it was still very noticeable in-game), and the
+-- sound keeps rising. In the driver's view the game keeps the filter on anyway, so nothing
+-- switches there: the sound just comes back slowly.
+-- Phases: "hold" = the game sound cut (or dropped to DROP, for a blackout that doesn't cut
+-- it), muffled, until it starts coming back: at 'Audio returns after' with 'Hear game before
+-- you recover', otherwise as you come to; "back" = on its way back the muffled way (SND.back's
+-- sq), over Hearing returns over, until it's at AT; nil = off.
+SND.muf.start = function(cut)   -- a blackout starts; cut = it cuts the game sound
+    local U = SND.muf
+    if not U.on[0] then
+        -- switched off since the last one, its sound still on the way back muffled: the new
+        -- blackout takes the sound over (not cut: it comes straight back, clear)
+        if U.phase then U.phase = nil; if not cut then SND.back() end end
+        return
+    end
+    U.phase = "hold"
+    if not cut then U.drop() end   -- not cut: it goes muffled and drops at once, sudden like the crash
+end
+-- The game sound down to DROP at once, from wherever it is (muteGame puts the player's volumes
+-- back first if it's on its way back): a blackout that doesn't cut it (its start, or a crash
+-- blackout carrying on as a drowning one that doesn't). A death sound FILE still playing keeps
+-- its channels on (as in PASSOUT.handSound).
+SND.muf.drop = function()
+    soundBackFadeTimer = 0
+    muteGame((SND.ic or SND.web) and "(file)" or "", nil, SND.muf.DROP)
+end
+-- The game sound starts coming back the muffled way, from wherever it is, over `dur` (no dur =
+-- Hearing returns over). Hear game before you recover has nothing left to wait for.
+SND.muf.back = function(dur)
+    local U = SND.muf
+    soundBackTimer = 0
+    SND.back(dur or U.len[0], true)
+    U.phase = soundCutActive and "back" or nil
+end
+-- A reset or recover (cancelDeathScreen, after its SND.back over the Lift time), or the level
+-- ending (no lift: that SND.back has brought the sound back at once). With the game sound
+-- muffled and on, it comes back over the Lift time the muffled way, the filter going off at AT;
+-- with the sound silent (nothing to hear switch) or already back, off at once.
+SND.muf.lift = function(lift)
+    local U = SND.muf
+    if U.phase and soundCutActive and SND.level > 0 then
+        U.back(lift)
+    else
+        U.phase = nil
+    end
+end
+-- "Test muffled hearing": the game sound out at once, as a blackout cuts it, and straight
+-- back the muffled way, over Hearing returns over
+SND.muf.test = function()
+    muteGame((SND.ic or SND.web) and "(file)" or "")
+    SND.muf.back()
+end
+-- The game's own value, worked out the way core_sounds does it: its inside modifier (a hidden
+-- audio setting, 1 by default) to the 4th power while the camera is inside the player's car
+-- (the driver's view and the other inside views), else 0.
+SND.muf.game = function()
+    local m = tonumber(settings.getValue('AudioInsideModifier')) or 1
+    local inside = (core_camera and core_camera.isCameraInside(0, vec3(core_camera.getPositionXYZ()))) or 0
+    return m * m * m * m * inside
+end
+-- every frame, after core_sounds (onPreRender; the sound's swell back runs in onUpdate, before
+-- this, so its level is this frame's)
+SND.muf.apply = function()
+    local U = SND.muf
+    if not U.phase then return end
+    local off = U.phase == "back" and SND.level >= U.AT   -- back to AT: the filter off now, while it's quiet
+    local ok, err = pcall(function()
+        local v = U.game()
+        if not off then v = math.max(v, 1) end
+        Engine.Audio.getGlobalParams():setParameterValue("g_CamOnboard", v)
+    end)
+    if off or not ok then
+        U.phase = nil                 -- over: nothing sent from now on (the sound keeps rising)
+    end
+    if not ok and not U.warned then   -- never guess the game's value: no muffle rather than a wrong one
+        U.warned = true
+        log('W', "DeathScreen", "Muffled hearing is off for now: couldn't set the game's sound filter (" .. tostring(err) .. ").")
+    end
 end
 
 -- force = ignore the enabled flag (used by the Test button/keybind)
@@ -1641,7 +2358,25 @@ DRIVER.unblock = function()
     end)
 end
 
-local function triggerDeathScreen(force, crashForce, held, injSpeed)
+-- "Hazard lights after a crash": switched on in the car's own Lua with the game's hazard
+-- switch (electrics.set_warn_signal, what the hazard key uses), only when a crash or an
+-- upside-down pass-out triggers, and left alone if they're already on (switching them on
+-- again would restart the blink). That's all: the game itself switches hazards (and turn
+-- signals) off on every reset and recover/rewind (0.40.6 lua/vehicle/ai.lua,
+-- resetInternalStates), so the mod never switches them off or keeps track of them.
+DRIVER.HAZ_ON_CMD = [[
+    if not (electrics and electrics.set_warn_signal and electrics.values) then return end
+    if (electrics.values.hazard_enabled or 0) == 1 then return end
+    electrics.set_warn_signal(true)
+]]
+DRIVER.hazardsNow = function()
+    if not DRIVER.hazards[0] then return end
+    local veh = be:getPlayerVehicle(0)
+    if not veh then return end
+    pcall(function() veh:queueLuaCommand(DRIVER.HAZ_ON_CMD) end)
+end
+
+local function triggerDeathScreen(force, crashForce, held, injSpeed, drown)
     if isShowing then return end
     -- crash blackout is gated by 'Enable blackout'; a pass-out (held) is its own trigger
     -- and only needs the global 'Enabled', so it works even with the blackout turned off
@@ -1669,8 +2404,8 @@ local function triggerDeathScreen(force, crashForce, held, injSpeed)
     end
 
     -- A passout is a faint, not an impact: fade to black GRADUALLY (its own timer),
-    -- instead of the crash's near-instant snap.
-    local fadeInMs  = math.floor((held and PASSOUT.fadeIn[0] or fadeInPtr[0]) * 1000 + 0.5)
+    -- instead of the crash's near-instant snap. Drowning has its own (slower) fade.
+    local fadeInMs  = math.floor((held and (drown and PASSOUT.drownFadeIn[0] or PASSOUT.fadeIn[0]) or fadeInPtr[0]) * 1000 + 0.5)
     local holdMs    = math.floor(holdSec * 1000 + 0.5)
     local fadeOutMs = math.floor(fadeOutPtr[0] * 1000 + 0.5)
     -- The overlay (and with it the injury report) is torn down at fadeIn+hold whether or not
@@ -1714,8 +2449,12 @@ local function triggerDeathScreen(force, crashForce, held, injSpeed)
 
     isShowing   = true
     heldActive  = held or false
+    PASSOUT.drowning = drown or false   -- a drowning hold lifts out of the water, not by flipping back over
+    PASSOUT.forced   = force or false   -- Test button / other mods: never kept black under water
+    PASSOUT.waitT    = 0                -- not kept black in the water (see PASSOUT.updateDrown)
     activeTimer = (fadeInMs + holdMs + fadeOutMs) / 1000 + 0.25   -- (ignored while heldActive)
     DRIVER.blockNow()   -- "Block controls while dead" (released in onUpdate as the screen clears)
+    if not force and not drown then DRIVER.hazardsNow() end   -- "Hazard lights after a crash": crash or upside-down pass-out, not the Test button or drowning
     -- Hide the game's UI apps for the duration (the minimap otherwise sits on top of the
     -- black). Latched so the restore in restoreHiddenUI() only fires if we actually hid them.
     if UIAPPS.hide[0] and not UIAPPS.hidden then
@@ -1729,26 +2468,32 @@ local function triggerDeathScreen(force, crashForce, held, injSpeed)
     soundBackFadeTimer = 0
     -- Which sound this trigger plays: the main death sound on a crash; on a pass-out
     -- (only if opted in) the pass-out sound, or the main one if that field is blank.
+    -- Drowning has its own opt-in, sound and volume (a blank sound = the main one too).
     -- Resolved up front so the sound-cut's channel handling and the playback agree.
     local soundEv, soundVol = "", soundVolPtr[0]
-    if soundPtr[0] and (not held or PASSOUT.playSound[0]) then
+    local optIn = PASSOUT.playSound[0]
+    if drown then optIn = PASSOUT.drownPlaySound[0] end   -- drowning's own switch
+    if soundPtr[0] and (not held or optIn) then
         soundEv = ffi.string(soundEventBuf)
         if held then
-            local ps = ffi.string(PASSOUT.soundBuf)
+            local ps = ffi.string(drown and PASSOUT.drownSoundBuf or PASSOUT.soundBuf)
             if ps ~= "" then soundEv = ps end
-            soundVol = PASSOUT.soundVol[0]   -- pass-out has its own volume
+            soundVol = drown and PASSOUT.drownSoundVol[0] or PASSOUT.soundVol[0]   -- each has its own volume
         end
     end
-    if soundCutPtr[0] then
-        muteGame(soundEv)
+    local cut = soundCutPtr[0]
+    if drown then cut = PASSOUT.drownCut[0] end   -- drowning has its own sound settings
+    if cut then
+        muteGame(soundEv, drown and PASSOUT.drownSndOut[0])   -- drowning can fade it out instead of cutting it at once
         -- hear-before-you-see only for a timed blackout; a held passout stays cut until release
         soundBackTimer = (not held and soundBackPtr[0]) and math.max(0.05, soundBackAtPtr[0]) or 0
     else
         soundBackTimer = 0
     end
-    if soundEv ~= "" then playDeathSound(soundEv, soundVol) end
+    if soundEv ~= "" then playDeathSound(soundEv, soundVol, held and (drown and "drown" or "flip") or "crash") end
     if SM.on[0] and not held then triggerSlowmo(crashForce) end   -- no indefinite slow-mo for a held passout
     armRecoveryBlur()   -- fires when the black starts lifting (handled in onUpdate / on release)
+    SND.onBlackout(held, fadeInMs / 1000, cut)   -- heartbeat waits for you to come to; a crash's ringing; muffle
     -- Injury report: on a real crash, query deformation for the direction then show it async
     -- (onDeformResult); a manual Test has no crash, so show one immediately with a random region.
     if INJ.on[0] and not held then
@@ -2013,7 +2758,9 @@ local function section(label, defaultOpen)
     local cur = sectionOpen[label]
     if cur == nil then cur = (defaultOpen == true); sectionOpen[label] = cur end
     im.SetNextItemOpen(cur, im.Cond_Always)
-    local open = im.CollapsingHeader1(label)
+    -- "##section" = the header's own ImGui ID (it shows only the label), so a header never clashes
+    -- with a widget of the same name, like the Sound section and the death sound's Sound list
+    local open = im.CollapsingHeader1(label .. "##section")
     if open ~= cur then
         sectionOpen[label] = open
         sectionDirty = true
@@ -2057,67 +2804,157 @@ local function slider(id, label, ptr, minv, maxv, fmt, tip)
     return changed
 end
 
--- The "Effects" + "Damage vignette" sections live in their own function so the
--- upvalues they reference don't count against drawSettingsWindow (Lua caps a
--- function at 60 upvalues, and the settings window was blowing past it).
-local function drawEffects()
+-- "Heartbeat and tinnitus" section (on SND, not a new local: the main chunk is at LuaJIT's
+-- 200-locals cap). Drawn by drawEffects, between Sound and Damage flash.
+SND.drawUI = function()
     local dirty = false
-    --------------------------------------------------------------------------
-    if section("Effects", true) then
-        if checkbox("Slow-motion on crash", SM.on,
-            "Briefly slows the game down when you crash, for a dramatic replay. Works even with the blackout turned off, if you just want the slow-mo (like Need for Speed Shift / RaceDriver GRID).") then dirty = true end
-        if SM.on[0] then
-            if slider("smf", "Game speed", SM.factor, 0.05, 1.0, "%.2f",
-                "How slow it goes. 0.30 = 30 percent speed. Lower is more dramatic. (With 'Scale with crash force' on, this is the deepest, for a full-blast crash.)") then dirty = true end
-            if slider("smd", "Slow-mo length", SM.dur, 0.0, 10.0, "%.1f s",
-                "How long the slow-motion lasts (real seconds). (With 'Scale with crash force' on, this is the full length, for a full-blast crash.)") then dirty = true end
-            if checkbox("Scale with crash force##slow", SM.scale,
-                "Bigger crashes get longer and deeper slow-mo. 'Slow-mo length' and 'Game speed' above become the full-blast values; set a Min equal to its max to not scale that one. Works with the blackout off too.") then dirty = true end
-            if SM.scale[0] then
-                if slider("slmind", "Min slow-mo length", SM.minDur, 0.0, 10.0, "%.1f s",
-                    "Shortest slow-mo, for a crash that just barely triggers.") then dirty = true end
-                if slider("slminf", "Mildest game speed", SM.minFactor, 0.05, 1.0, "%.2f",
-                    "Game speed for a barely-triggering crash. Higher = milder on small crashes; it deepens toward 'Game speed' as crashes get harder.") then dirty = true end
-                if slider("slfull", "Full-blast force", SM.full, 1000.0, 500000.0, "%.0f",
-                    "Crash force at or above which slow-mo hits its full length and depth. Watch 'Biggest so far' after a big crash to pick a value.") then dirty = true end
+    if section("Heartbeat and tinnitus", false) then
+        local H, R, U, adv = SND.heart, SND.ring, SND.muf, not UIAPPS.simple
+        if checkbox("Heartbeat on recovery", H.on,
+            "As you come to after any blackout (a crash, passing out or drowning), you hear your heart pounding and slowing down, and the screen edges pulse with each beat. The game's UI makes the sound itself (no sound file needed), so 'Cut game sound' never silences it. It follows your Master volume (Options > Audio) and plays on Windows' default sound output. Preview it with 'Test death screen' at the bottom, or 'Test heartbeat' in the Advanced view.") then dirty = true end
+        if H.on[0] then
+            if slider("hbvol", "Heartbeat volume", H.vol, 0.0, 1.0, "%.2f",
+                "How loud the heartbeat is. It also follows your Master volume: Master at 0 = silent.") then dirty = true end
+            if adv then
+                if slider("hblen", "Heartbeat length", H.len, 1.0, 20.0, "%.1f s",
+                    "How long you hear it after you come to. It fades out towards the end.") then dirty = true end
+                if slider("hbrate", "Heart rate at first", H.rateA, 40.0, 200.0, "%.0f bpm",
+                    "How fast it beats as you come to (beats per minute).") then dirty = true end
+                if slider("hbcalm", "Heart rate at the end", H.rateB, 40.0, 200.0, "%.0f bpm",
+                    "How fast it beats by the end. Lower than at first = it calms down; the same = a steady beat.") then dirty = true end
+                if checkbox("Pulse the screen edges", H.pulse,
+                    "The screen edges pulse with each beat, fading with it. Off = sound only.") then dirty = true end
+                if H.pulse[0] then
+                    if im.ColorEdit3("Pulse color", H.color) then dirty = true end
+                    im.SameLine()
+                    if im.Button("Reset##pulsecol") then
+                        for i = 0, 2 do H.color[i] = im.Float(H.DEF_COLOR[i + 1]) end
+                        dirty = true
+                    end
+                    if slider("hbstr", "Pulse strength", H.str, 0.05, 1.0, "%.2f",
+                        "How strongly the edges pulse.") then dirty = true end
+                end
+                if im.Button("Test heartbeat") then SND.heartNow() end
             end
         end
+        if checkbox("Tinnitus after a crash", R.on,
+            "A short, quiet ringing in your ears after a crash (not after passing out or drowning). It starts with the crash, rings while the screen is black and fades as your hearing comes back. Made by the game's UI like the heartbeat, so 'Cut game sound' doesn't silence it, and it follows your Master volume.") then dirty = true end
+        if R.on[0] then
+            if slider("tinvol", "Tinnitus volume", R.vol, 0.0, 1.0, "%.2f",
+                "How loud the ringing is. Capped so it can't hurt your ears: at 1.00 it's a tenth of full loudness. With 'Cut game sound' off it rings 2.5 times louder (up to a quarter), so you hear it over the game sound. It also follows your Master volume.") then dirty = true end
+            if adv then
+                if slider("tinlen", "Tinnitus length", R.len, 0.5, 15.0, "%.1f s",
+                    "How long it rings. It fades out over most of that time.") then dirty = true end
+                if slider("tinhz", "Tinnitus pitch", R.hz, 1000.0, 8000.0, "%.0f Hz",
+                    "How high the ringing is. Lower it if it's unpleasant.") then dirty = true end
+                -- As you come to and Both need the muffle (over the full game sound it can't be heard):
+                -- without it they're greyed out, one already picked stays picked, and it rings at the crash.
+                local noMuf = not U.on[0]
+                im.Text("When it rings:"); im.SameLine()
+                if im.RadioButton2("At the crash##ring", R.when, 0) then dirty = true end
+                if noMuf then im.BeginDisabled() end
+                im.SameLine(); if im.RadioButton2("As you come to##ring", R.when, 1) then dirty = true end
+                im.SameLine(); if im.RadioButton2("Both##ring", R.when, 2) then dirty = true end
+                if noMuf then im.EndDisabled() end
+                im.SameLine(); helpMarker("At the crash: it starts with the crash and rings while the screen is black. As you come to: it starts as the black lifts, so you hear it as the game sound comes back, as loud as with 'Cut game sound' off. Both: at the crash and again as you come to. As you come to and Both need Muffled hearing on recovery (under Sound): without it, it rings at the crash.")
+                if noMuf then   -- (wrapped at the window's edge)
+                    im.PushTextWrapPos(0); im.TextDisabled("As you come to and Both need Muffled hearing on recovery (under Sound); without it, it rings at the crash."); im.PopTextWrapPos()
+                end
+                if im.Button("Test tinnitus") then SND.ringNow() end
+            end
+        end
+    end
+    return dirty
+end
 
-        if checkbox("Crash blur", BLUR.on,
-            "Blurs the whole screen for a moment on a crash, like being dazed. Uses the game's own full-screen blur. Turn off the death screen to see it clearly, or use the Test button.") then dirty = true end
-        if BLUR.on[0] then
-            if slider("blura", "Blur strength", BLUR.amt, 0.05, 1.0, "%.2f",
-                "How blurry it gets. Lower = subtler, 1.0 = full menu-grade blur.") then dirty = true end
-            if slider("blurd", "Blur length", BLUR.dur, 0.1, 8.0, "%.1f s",
-                "How long the blur holds at full before easing off (not counting the fades).") then dirty = true end
-            if checkbox("Fade in##blur", BLUR.fadeIn,
-                "Ease the blur in. Off = it snaps on instantly.") then dirty = true end
-            if BLUR.fadeIn[0] then
-                if slider("blurfin", "Fade in time", BLUR.fadeInDur, 0.0, 5.0, "%.1f s",
-                    "How long the blur takes to ramp in.") then dirty = true end
+-- Under each death sound's picker: its volume, fade in and fade out, where they work. kind =
+-- "crash" / "flip" / "drown" (SND.fx). A file in the UI page gets all three; a file on the
+-- intercom none (it has no volume or fades of its own), and the crash sound then says the
+-- Intercom volume decides. A built-in "event:" sound saved before the dropdown keeps what
+-- 1.0.5 showed: its volume, and for the crash sound its fade-out. The fades show in the
+-- Advanced view only (adv). FX_LABELS: each sound's fade rows have names of their own.
+SND.FX_LABELS = {
+    crash = { "Fade in sound", "Fade-in length", "Fade out sound", "Fade-out length" },
+    flip  = { "Fade in pass-out sound", "Pass-out fade-in length", "Fade out pass-out sound", "Pass-out fade-out length" },
+    drown = { "Fade in drowning sound", "Drowning fade-in length", "Fade out drowning sound", "Drowning fade-out length" },
+}
+SND.drawFx = function(kind, volId, volLabel, volHelp, adv)
+    local fx = SND.fx[kind]
+    local name = ffi.string(fx.buf)
+    if name == "" then name = ffi.string(soundEventBuf) end   -- "(same as Death sound)"
+    if name == "" then return false end
+    local file, dirty, L = SND.isFile(name), false, SND.FX_LABELS[kind]
+    if file and SND.intercom[0] then
+        if kind == "crash" then im.TextDisabled("Loudness: the game's Intercom volume (Options > Audio).") end
+        return false
+    end
+    if slider(volId, volLabel, fx.vol, 0.0, 3.0, "%.2f", volHelp) then dirty = true end
+    if not adv then return dirty end
+    if file then   -- fading in needs the UI page
+        if checkbox(L[1], fx.fin,
+            "Start the sound silent and bring it up to full volume, instead of full volume straight away.") then dirty = true end
+        if fx.fin[0] then
+            if slider("sndfin_" .. kind, L[2], fx.finDur, 0.1, 10.0, "%.1f s",
+                "How long the sound takes to come up to full volume.") then dirty = true end
+        end
+    end
+    if file or kind == "crash" then
+        if checkbox(L[3], fx.fout,
+            "Ease the sound out near its end instead of cutting off abruptly.") then dirty = true end
+        if fx.fout[0] then
+            if slider((kind == "crash") and "sfade" or ("sndfout_" .. kind), L[4], fx.foutDur, 0.1, 10.0, "%.1f s",
+                "How long the fade-out at the end takes. It never takes more than the last half of the sound, so a short sound like a gunshot keeps its punch.") then dirty = true end
+        end
+    end
+    return dirty
+end
+-- "Test sound" under the pass-out / drowning sound: plays it the way passing out / drowning would.
+SND.test = function(kind)
+    local fx = SND.fx[kind]
+    local name = ffi.string(fx.buf)
+    if name == "" then name = ffi.string(soundEventBuf) end
+    if name ~= "" then playDeathSound(name, fx.vol[0], kind) end
+end
+
+-- "Sound" section, between Effects and Heartbeat and tinnitus: every sound setting in one
+-- place, in three groups. Game sound: cutting the game sound and how it comes back. Death
+-- sounds: the crash sound and, under it, the pass-out and drowning sounds (they only play while
+-- Death sound is on). While drowning: drowning's own sound cut. On SND, not a new local (the
+-- main chunk is at LuaJIT's 200-locals cap); drawn by drawEffects.
+SND.drawSound = function()
+    local dirty = false
+    if section("Sound", true) then
+        local U, adv = SND.muf, not UIAPPS.simple
+        im.SeparatorText("Game sound")
+        if checkbox("Cut game sound", soundCutPtr,
+            "Mutes engine, tyres, crash, hazard-blinker and other game audio while the screen is black. A custom death sound still plays over it.") then dirty = true end
+        if soundCutPtr[0] and adv then
+            if checkbox("Hear game before you recover", soundBackPtr,
+                "Brings the game audio back BEFORE the screen clears -- you hear the world again while everything is still black, like your hearing returning before your sight.") then dirty = true end
+            if soundBackPtr[0] then
+                if slider("sback", "Audio returns after", soundBackAtPtr, 0.1, 8.0, "%.1f s",
+                    "How long after the crash the game audio comes back (while still black). Keep it shorter than the Blackout length, otherwise the audio just returns as the screen is already clearing.") then dirty = true end
+                -- muffled hearing brings the sound back over its own time: greyed out, the value kept
+                local muf = U.on[0]
+                if muf then im.BeginDisabled() end
+                if slider("sbackfade", "Audio fade-in", soundBackFadePtr, 0.0, 5.0, "%.1f s",
+                    "How long the game audio takes to swell back in when it returns. 0 = snaps on instantly; higher = a gradual return, like your hearing easing back.") then dirty = true end
+                if muf then   -- (the note wraps at the window's edge)
+                    im.EndDisabled(); im.PushTextWrapPos(0); im.TextDisabled(U.NOTE); im.PopTextWrapPos()
+                end
             end
-            if checkbox("Fade out##blur", BLUR.fadeOut,
-                "Ease the blur out. Off = it snaps off instantly.") then dirty = true end
-            if BLUR.fadeOut[0] then
-                if slider("blurfout", "Fade out time", BLUR.fadeOutDur, 0.0, 5.0, "%.1f s",
-                    "How long the blur takes to ramp out after the hold.") then dirty = true end
-            end
-            if slider("blurt", "Trigger at damage", BLUR.trig, 1000.0, 300000.0, "%.0f",
-                "Crash force that sets the blur off. Lower = even small bumps blur. Watch 'Biggest so far' in the trigger section to pick a value. (Its own threshold, separate from the death screen.)") then dirty = true end
-            if im.Button("Test blur") then triggerBlur() end
+        end
+        if checkbox("Muffled hearing on recovery", U.on,
+            "After any blackout (a crash, passing out or drowning), your hearing comes back slowly: the game sound comes back quiet and muffled, as if you were inside a closed car, clears once it's back to a fifth of its volume, and keeps rising to full. The game's filter is only on or off, so it switches off while the sound is still quiet, where you don't hear the change. With 'Hear game before you recover' on, the sound starts coming back at 'Audio returns after', while the screen is still black; otherwise as you come to. With 'Cut game sound' off, the sound goes muffled and drops to a tenth at once as the screen goes black, then comes back the same way as you come to. A reset or recover brings it back over the Lift time (at once with 'Smooth lift on reset' off). It uses the game's own inside-the-car sound filter: in the driver's view the game already muffles the sound this way, so there you only hear it come back slowly.") then dirty = true end
+        if U.on[0] then
+            if slider("muflen", "Hearing returns over", U.len, 0.5, 20.0, "%.1f s",
+                "How long the game sound takes to come back after a blackout. It's muffled until it's back to a fifth of its volume. While Muffled hearing is on, this takes the place of 'Audio fade-in' and 'Drowning audio fade-in'.") then dirty = true end
+            if adv and im.Button("Test muffled hearing") then SND.muf.test() end
         end
 
-        if checkbox("Blur on recovery (after blackout)", recoveryBlurPtr,
-            "As the blackout fades back in, the screen starts blurry and sharpens -- like regaining your vision. Fires when the black lifts, so it needs the death screen. Use 'Test death screen' to preview.") then dirty = true end
-        if recoveryBlurPtr[0] then
-            if slider("rblura", "Recovery strength", recoveryBlurAmtPtr, 0.05, 1.0, "%.2f",
-                "How blurry your vision is when it first comes back.") then dirty = true end
-            if slider("rblurd", "Clear time", recoveryBlurDurPtr, 0.1, 8.0, "%.1f s",
-                "How long the blur takes to clear as your vision returns.") then dirty = true end
-        end
-
+        im.SeparatorText("Death sounds")
         if checkbox("Death sound", soundPtr,
-            "Play a sound the moment it triggers.") then dirty = true end
+            "Play a sound the moment it triggers. Passing out and drowning play a sound too while this is on: their own sound settings show below it in the Advanced view.") then dirty = true end
         if soundPtr[0] then
             if SND.pick("Sound", soundEventBuf) then dirty = true end
             helpMarker("Your OWN sound: put a sound file (.ogg, .wav, .mp3 or .flac) in the sounds folder (button below), then pick it here. The list refreshes every time you open it. It plays even with 'Cut game sound' on.")
@@ -2129,57 +2966,133 @@ local function drawEffects()
                     if Engine and Engine.Platform then Engine.Platform.exploreFolder(SOUND_DIR) end
                 end)
             end
-            helpMarker("Opens the folder where your sound files go, in Windows Explorer. Drop a file in, then pick it in the Sound list above.")
-            if SND.isFile(ffi.string(soundEventBuf)) then
-                -- files play through the game's intercom, which has no volume/fade of its own
-                im.TextDisabled("Loudness: the game's Intercom volume (Options > Audio).")
-            elseif ffi.string(soundEventBuf) ~= "" then   -- a built-in "event:" sound saved before the dropdown
-                if slider("svol", "Volume", soundVolPtr, 0.0, 3.0, "%.2f",
-                    "Sound volume. 1.0 = normal, higher = louder.") then dirty = true end
-                if checkbox("Fade out sound", soundFadePtr,
-                    "Ease the sound out near its end instead of cutting off abruptly.") then dirty = true end
-                if soundFadePtr[0] then
-                    if slider("sfade", "Fade length", soundFadeDurPtr, 0.1, 10.0, "%.1f s",
-                        "How long the fade-out at the end takes.") then dirty = true end
+            helpMarker("Opens the folder where your sound files go, in Windows Explorer. Drop a file in, then pick it in a Sound list.")
+            if adv then
+                if checkbox("Play on the game's intercom", SND.intercom,
+                    "Off: your sound files play through the game's UI, like the heartbeat, with their own volume and fades, and follow your Master volume. They play on Windows' default sound device. On: they play on the game's intercom instead, on the device picked in the game's audio options, at the Intercom volume (Options > Audio); the volume and fades here don't apply then. Also for the pass-out and drowning sounds. If a file can't play through the game's UI, it plays on the intercom by itself.") then dirty = true end
+            end
+            if SND.drawFx("crash", "svol", "Volume",
+                "How loud the sound plays. 1.0 = normal, higher = louder. It also follows your Master volume.", adv) then dirty = true end
+            if im.Button("Test sound") then playDeathSound() end
+            -- the pass-out and drowning sounds, while those blackouts are on
+            if adv and PASSOUT.on[0] then
+                if checkbox("Play death sound on pass-out", PASSOUT.playSound,
+                    "When you pass out from being upside down, also play a sound (crashes still use the Death sound above). Off = stay silent on a pass-out. Shows while 'Pass out when upside down' is on.") then dirty = true end
+                if PASSOUT.playSound[0] then
+                    if SND.pick("Pass-out sound", PASSOUT.soundBuf, "(same as Death sound)") then dirty = true end
+                    helpMarker("Optional: a DIFFERENT sound for passing out, e.g. faint.ogg, from the same sounds folder. '(same as Death sound)' reuses your main Death sound.")
+                    if SND.drawFx("flip", "flipvol", "Pass-out volume",
+                        "How loud the pass-out sound plays (1.0 = normal). Separate from the crash Death sound's volume. It also follows your Master volume.", true) then dirty = true end
+                    if im.Button("Test pass-out sound") then SND.test("flip") end
                 end
             end
-            if im.Button("Test sound") then playDeathSound() end
+            if adv and PASSOUT.drown[0] then
+                if checkbox("Play death sound on drowning", PASSOUT.drownPlaySound,
+                    "When you drown, also play a sound (pick it below; by default your Death sound). It has its own sound, so it works with passing out off. Off = stay silent when you drown. Shows while 'Drowning blackout' is on.") then dirty = true end
+                if PASSOUT.drownPlaySound[0] then
+                    if SND.pick("Drowning sound", PASSOUT.drownSoundBuf, "(same as Death sound)") then dirty = true end
+                    helpMarker("Optional: a DIFFERENT sound for drowning, e.g. gasp.ogg, from the same sounds folder. '(same as Death sound)' reuses your main Death sound.")
+                    if SND.drawFx("drown", "drownvol", "Drowning volume",
+                        "How loud the drowning sound plays (1.0 = normal). Separate from the crash and pass-out volumes. It also follows your Master volume.", true) then dirty = true end
+                    if im.Button("Test drowning sound") then SND.test("drown") end
+                end
+            end
         end
 
-        if checkbox("Edge vignette", vignettePtr,
-            "Add a dark tint around the screen edges instead of flat black.") then dirty = true end
-        if vignettePtr[0] then
-            if im.ColorEdit3("Vignette color", tintArr) then dirty = true end
-            im.SameLine()
-            if im.Button("Reset##tint") then
-                tintArr[0] = im.Float(DEFAULT_TINT[1])
-                tintArr[1] = im.Float(DEFAULT_TINT[2])
-                tintArr[2] = im.Float(DEFAULT_TINT[3])
-                dirty = true
+        if adv and PASSOUT.drown[0] then   -- drowning's own sound cut, while Drowning blackout is on
+            im.SeparatorText("While drowning")
+            if checkbox("Cut game sound while drowning", PASSOUT.drownCut,
+                "Mutes the game audio while you're drowning. A death sound still plays over it. Off = you keep hearing the game.") then dirty = true end
+            if PASSOUT.drownCut[0] then
+                if slider("drownsout", "Drowning audio fade-out", PASSOUT.drownSndOut, 0.0, 5.0, "%.1f s",
+                    "How long the game audio takes to fade away as you drown. The default 3 s matches the Drowning fade, so the sound goes with the screen. 0 = cuts at once.") then dirty = true end
+                local muf = U.on[0]   -- (as the Audio fade-in under Cut game sound)
+                if muf then im.BeginDisabled() end
+                if slider("drownsback", "Drowning audio fade-in", PASSOUT.drownSndBack, 0.0, 5.0, "%.1f s",
+                    "How long the game audio takes to swell back when the car gets out of the water. 0 = snaps back at once.") then dirty = true end
+                if muf then   -- (the note wraps at the window's edge)
+                    im.EndDisabled(); im.PushTextWrapPos(0); im.TextDisabled(U.NOTE); im.PopTextWrapPos()
+                end
             end
-            if checkbox("Appear after blackout", vignetteAfterPtr,
-                "On: the vignette waits until the screen is fully black, then comes in. Off: it comes in together with the black.") then dirty = true end
-            if checkbox("Fade in", vigFadeInPtr,
-                "Fade the vignette in. Off = it snaps on instantly.") then dirty = true end
-            if vigFadeInPtr[0] then
-                if slider("vfin", "Fade in time", vigFadeInDurPtr, 0.0, 5.0, "%.1f s",
-                    "How long the vignette takes to fade in.") then dirty = true end
+        end
+    end
+    return dirty
+end
+
+-- The "Effects", "Sound", "Heartbeat and tinnitus" and "Damage flash" sections live in their
+-- own functions so the upvalues they reference don't count against drawSettingsWindow (Lua
+-- caps a function at 60 upvalues, and the settings window was blowing past it).
+local function drawEffects()
+    local dirty = false
+    local adv = not UIAPPS.simple
+    --------------------------------------------------------------------------
+    if section("Effects", true) then
+        if checkbox("Slow-motion on crash", SM.on,
+            "Briefly slows the game down when you crash, for a dramatic replay. Works even with the blackout turned off, if you just want the slow-mo (like Need for Speed Shift / RaceDriver GRID).") then dirty = true end
+        if SM.on[0] then
+            if slider("smf", "Game speed", SM.factor, 0.05, 1.0, "%.2f",
+                "How slow it goes. 0.30 = 30 percent speed. Lower is more dramatic. (With 'Scale slow-mo with crash force' on, this is the deepest, for a full-blast crash.)") then dirty = true end
+            if adv then
+                if slider("smd", "Slow-mo length", SM.dur, 0.0, 10.0, "%.1f s",
+                    "How long the slow-motion lasts (real seconds). (With 'Scale slow-mo with crash force' on, this is the full length, for a full-blast crash.)") then dirty = true end
+                if checkbox("Scale slow-mo with crash force", SM.scale,
+                    "Bigger crashes get longer and deeper slow-mo. 'Slow-mo length' and 'Game speed' above become the full-blast values; set a Min equal to its max to not scale that one. Works with the blackout off too.") then dirty = true end
+                if SM.scale[0] then
+                    if slider("slmind", "Min slow-mo length", SM.minDur, 0.0, 10.0, "%.1f s",
+                        "Shortest slow-mo, for a crash that just barely triggers.") then dirty = true end
+                    if slider("slminf", "Mildest game speed", SM.minFactor, 0.05, 1.0, "%.2f",
+                        "Game speed for a barely-triggering crash. Higher = milder on small crashes; it deepens toward 'Game speed' as crashes get harder.") then dirty = true end
+                    if slider("slfull", "Slow-mo full-blast force", SM.full, 1000.0, 500000.0, "%.0f",
+                        "Crash force at or above which slow-mo hits its full length and depth. Watch 'Biggest so far' after a big crash to pick a value.") then dirty = true end
+                end
             end
-            if checkbox("Fade out", vigFadeOutPtr,
-                "Fade the vignette out when the death screen ends. Off = it vanishes instantly.") then dirty = true end
-            if vigFadeOutPtr[0] then
-                if slider("vfout", "Fade out time", vigFadeOutDurPtr, 0.0, 5.0, "%.1f s",
-                    "How long the vignette takes to fade out. It finishes right as the black hold ends, and is capped to the Blackout length.") then dirty = true end
+        end
+
+        if checkbox("Crash blur", BLUR.on,
+            "Blurs the whole screen for a moment on a crash, like being dazed. Uses the game's own full-screen blur. Turn off the death screen to see it clearly, or use 'Test blur' in the Advanced view.") then dirty = true end
+        if BLUR.on[0] and adv then
+            if slider("blura", "Blur strength", BLUR.amt, 0.05, 1.0, "%.2f",
+                "How blurry it gets. Lower = subtler, 1.0 = full menu-grade blur.") then dirty = true end
+            if slider("blurd", "Blur length", BLUR.dur, 0.1, 8.0, "%.1f s",
+                "How long the blur holds at full before easing off (not counting the fades).") then dirty = true end
+            if checkbox("Blur fade in", BLUR.fadeIn,
+                "Ease the blur in. Off = it snaps on instantly.") then dirty = true end
+            if BLUR.fadeIn[0] then
+                if slider("blurfin", "Blur fade-in time", BLUR.fadeInDur, 0.0, 5.0, "%.1f s",
+                    "How long the blur takes to ramp in.") then dirty = true end
             end
+            if checkbox("Blur fade out", BLUR.fadeOut,
+                "Ease the blur out. Off = it snaps off instantly.") then dirty = true end
+            if BLUR.fadeOut[0] then
+                if slider("blurfout", "Blur fade-out time", BLUR.fadeOutDur, 0.0, 5.0, "%.1f s",
+                    "How long the blur takes to ramp out after the hold.") then dirty = true end
+            end
+            if slider("blurt", "Trigger at damage", BLUR.trig, 1000.0, 300000.0, "%.0f",
+                "Crash force that sets the blur off. Lower = even small bumps blur. Watch 'Biggest so far' in the trigger section to pick a value. (Its own threshold, separate from the death screen.)") then dirty = true end
+            if im.Button("Test blur") then triggerBlur() end
+        end
+
+        if checkbox("Blur on recovery (after blackout)", recoveryBlurPtr,
+            "As the blackout fades back in, the screen starts blurry and sharpens -- like regaining your vision. Fires when the black lifts, so it needs the death screen. Use 'Test death screen' to preview.") then dirty = true end
+        if recoveryBlurPtr[0] and adv then
+            if slider("rblura", "Recovery strength", recoveryBlurAmtPtr, 0.05, 1.0, "%.2f",
+                "How blurry your vision is when it first comes back.") then dirty = true end
+            if slider("rblurd", "Clear time", recoveryBlurDurPtr, 0.1, 8.0, "%.1f s",
+                "How long the blur takes to clear as your vision returns.") then dirty = true end
         end
     end
 
     --------------------------------------------------------------------------
-    if section("Damage vignette (any crash)", true) then
-        if checkbox("Enable damage vignette", DVIG.on,
+    if SND.drawSound() then dirty = true end   -- Sound
+    if SND.drawUI() then dirty = true end      -- Heartbeat and tinnitus
+
+    --------------------------------------------------------------------------
+    -- (called "Damage vignette (any crash)" before 1.0.6: the same settings and keys)
+    if section("Damage flash (any crash)", true) then
+        if checkbox("Enable damage flash", DVIG.on,
             "FPS-style: ANY crash (even a light one, no death screen needed) flashes a colored vignette at the screen edges that fades away. The bigger the hit, the stronger it flashes.") then dirty = true end
-        if DVIG.on[0] then
-            if im.ColorEdit3("Color", DVIG.color) then dirty = true end
+        if DVIG.on[0] and adv then
+            if im.ColorEdit3("Flash color", DVIG.color) then dirty = true end
             im.SameLine()
             if im.Button("Reset##dmgcol") then
                 DVIG.color[0] = im.Float(DEFAULT_DMGCOLOR[1])
@@ -2206,13 +3119,23 @@ end
 local function drawInjury()
     local dirty = false
     if section("Injury report", false) then
-        im.TextColored(im.ImVec4(0.95, 0.75, 0.35, 1.0), "Experimental")
-        helpMarker("Injuries are estimated from the car's real crash deformation and impact physics. Most crashes read right, but odd multi-hit or corner crashes can misread. Pure roleplay flavour - not a medical sim.")
+        local adv = not UIAPPS.simple
+        local EXP = "Injuries are estimated from the car's real crash deformation and impact physics. Most crashes read right, but odd multi-hit or corner crashes can misread. Pure roleplay flavour - not a medical sim."
+        if adv then
+            im.TextColored(im.ImVec4(0.95, 0.75, 0.35, 1.0), "Experimental")
+            helpMarker(EXP)
+        end
         if checkbox("Show injury report", INJ.on,
             "After a crash, lists the 'injuries' you sustained - where you got hit, how hard, and whether the crush reached your seat. Pure roleplay flavour. Off by default.") then dirty = true end
+        if not adv then   -- (the Simple view: on the switch's own row, to save a row)
+            im.SameLine(); im.TextColored(im.ImVec4(0.95, 0.75, 0.35, 1.0), "Experimental")
+            helpMarker(EXP)
+        end
         if INJ.on[0] then
             if checkbox("Darkly funny", INJ.funny,
                 "Tone of the report. Off = clinical (\"Fractured rib\"). On = dark humour (\"Spleen has left the chat\").") then dirty = true end
+        end
+        if INJ.on[0] and adv then
             if checkbox("Deformation-based detection", INJ.deform,
                 "Reads the car's ACTUAL crush to tell where you got hit and whether the cabin was intruded (recommended). Tiny background cost while driving. Off = a lighter guess from the impact impulse only.") then dirty = true end
             if checkbox("Show impact direction", INJ.showDir,
@@ -2247,20 +3170,35 @@ local function drawInjury()
     return dirty
 end
 
--- "Cut game sound" and its audio-return sub-controls, split out so their pointers
--- don't count against drawSettingsWindow's upvalues (Lua caps a function at 60).
-local function drawSoundCut()
+-- "Tinted edges while black" (under Blackout) and its settings, split out so their pointers
+-- don't count against drawSettingsWindow's upvalues (Lua caps a function at 60). Called "Edge
+-- vignette" under Effects before 1.0.6: the same settings and keys.
+local function drawEdges(adv)
     local dirty = false
-    if checkbox("Cut game sound", soundCutPtr,
-        "Mutes engine, tyres, crash, hazard-blinker and other game audio while the screen is black. A custom death sound still plays over it.") then dirty = true end
-    if soundCutPtr[0] then
-        if checkbox("Hear game before you recover", soundBackPtr,
-            "Brings the game audio back BEFORE the screen clears -- you hear the world again while everything is still black, like your hearing returning before your sight.") then dirty = true end
-        if soundBackPtr[0] then
-            if slider("sback", "Audio returns after", soundBackAtPtr, 0.1, 8.0, "%.1f s",
-                "How long after the crash the game audio comes back (while still black). Keep it shorter than the Blackout length, otherwise the audio just returns as the screen is already clearing.") then dirty = true end
-            if slider("sbackfade", "Audio fade-in", soundBackFadePtr, 0.0, 5.0, "%.1f s",
-                "How long the game audio takes to swell back in when it returns. 0 = snaps on instantly; higher = a gradual return, like your hearing easing back.") then dirty = true end
+    if checkbox("Tinted edges while black", vignettePtr,
+        "Add a dark tint around the screen edges while it's black, instead of flat black.") then dirty = true end
+    if vignettePtr[0] and adv then
+        if im.ColorEdit3("Edge color", tintArr) then dirty = true end
+        im.SameLine()
+        if im.Button("Reset##tint") then
+            tintArr[0] = im.Float(DEFAULT_TINT[1])
+            tintArr[1] = im.Float(DEFAULT_TINT[2])
+            tintArr[2] = im.Float(DEFAULT_TINT[3])
+            dirty = true
+        end
+        if checkbox("Appear after blackout", vignetteAfterPtr,
+            "On: the tint waits until the screen is fully black, then comes in. Off: it comes in together with the black.") then dirty = true end
+        if checkbox("Edges fade in", vigFadeInPtr,
+            "Fade the tint in. Off = it snaps on instantly.") then dirty = true end
+        if vigFadeInPtr[0] then
+            if slider("vfin", "Edges fade-in time", vigFadeInDurPtr, 0.0, 5.0, "%.1f s",
+                "How long the tint takes to fade in.") then dirty = true end
+        end
+        if checkbox("Edges fade out", vigFadeOutPtr,
+            "Fade the tint out when the death screen ends. Off = it vanishes instantly.") then dirty = true end
+        if vigFadeOutPtr[0] then
+            if slider("vfout", "Edges fade-out time", vigFadeOutDurPtr, 0.0, 5.0, "%.1f s",
+                "How long the tint takes to fade out. It finishes right as the black hold ends, and is capped to the Blackout length.") then dirty = true end
         end
     end
     return dirty
@@ -2275,6 +3213,8 @@ local function drawMessage()
             "Show a big message (like GTA's WASTED) once the screen is black.") then dirty = true end
         if showTextPtr[0] then
             if im.InputText("Title", textBuf, TEXT_CAP) then dirty = true end
+        end
+        if showTextPtr[0] and not UIAPPS.simple then
             if im.ColorEdit3("Title color", colorArr) then dirty = true end
             im.SameLine()
             if im.Button("Reset##color") then
@@ -2333,35 +3273,65 @@ local function drawMessage()
     return dirty
 end
 
--- Presets section: name + Save, and a list of saved presets with Load / delete.
--- (Load/Save/delete each persist on their own, so nothing to return.)
+-- Presets section. Both views: a dropdown of your presets + Load (picking alone loads nothing,
+-- so a slip of the mouse can't replace your settings). Advanced also: a name box + Save, the
+-- presets folder, and the list with Load / X (X asks first). Load / Save / delete each persist
+-- on their own, so nothing to return.
 local function drawPresets()
     if section("Presets", false) then
-        im.PushItemWidth(im.GetContentRegionAvailWidth() * 0.58)
-        im.InputText("##presetname", presetNameBuf, PRESET_CAP)
-        im.PopItemWidth()
-        im.SameLine()
-        if im.Button("Save preset") then
-            savePreset(ffi.string(presetNameBuf):match("^%s*(.-)%s*$"))
-        end
-        helpMarker("Type a name and hit Save to store ALL your current settings as a preset. Load one below to switch to it instantly. Great for a 'cinematic' set vs a 'subtle' set, etc.")
-        if im.Button("Open presets folder") then
-            ensurePresetDir()
-            pcall(function() if Engine and Engine.Platform then Engine.Platform.exploreFolder(PRESETS_DIR) end end)
-        end
-        helpMarker("Each preset is its own file in here. To SHARE one, send someone the file; to add someone else's, drop it in this folder - it shows up in the list live, no restart needed.")
         local names = {}
         for k in pairs(presets) do names[#names + 1] = k end
         table.sort(names)
-        if #names == 0 then
-            im.TextDisabled("No presets saved yet.")
-        else
+        if UIAPPS.pick and not presets[UIAPPS.pick] then UIAPPS.pick = nil end   -- its file is gone
+        if UIAPPS.del and not presets[UIAPPS.del] then UIAPPS.del = nil end
+        im.PushItemWidth(im.GetContentRegionAvailWidth() * 0.58)
+        if im.BeginCombo("##presetpick", UIAPPS.pick or ((#names == 0) and "(no presets yet)" or "(choose a preset)")) then
             for _, name in ipairs(names) do
-                if im.Button("Load##p_" .. name) then loadPreset(name) end
-                im.SameLine()
-                if im.Button("X##p_" .. name) then deletePreset(name) end
-                im.SameLine()
-                im.Text(name)
+                if im.Selectable1(name, name == UIAPPS.pick) then UIAPPS.pick = name end
+            end
+            im.EndCombo()
+        end
+        im.PopItemWidth()
+        im.SameLine()
+        local none = (UIAPPS.pick == nil)
+        if none then im.BeginDisabled() end
+        if im.Button("Load##pick") and not none then loadPreset(UIAPPS.pick) end
+        if none then im.EndDisabled() end
+        helpMarker("Pick a preset, then click Load to switch to it. It replaces your settings, except your own setup: Enabled, the window options at the top and 'Play on the game's intercom' stay as they are. Each preset is a file in your presets folder: to share one, send someone the file; to add someone else's, drop it in that folder (the Advanced view has a button that opens it).")
+        if UIAPPS.note and presets[UIAPPS.noteFor] then
+            im.TextColored(im.ImVec4(1.0, 0.45, 0.35, 1.0), UIAPPS.note)
+        end
+        if not UIAPPS.simple then
+            im.PushItemWidth(im.GetContentRegionAvailWidth() * 0.58)
+            im.InputText("##presetname", presetNameBuf, PRESET_CAP)
+            im.PopItemWidth()
+            im.SameLine()
+            if im.Button("Save preset") then
+                savePreset(ffi.string(presetNameBuf):match("^%s*(.-)%s*$"))
+            end
+            helpMarker("Type a name and hit Save to store your current settings as a preset (all but your own setup: Enabled, the window options at the top and 'Play on the game's intercom'). Load one to switch to it instantly. Great for a 'cinematic' set vs a 'subtle' set, etc.")
+            if im.Button("Open presets folder") then
+                ensurePresetDir()
+                pcall(function() if Engine and Engine.Platform then Engine.Platform.exploreFolder(PRESETS_DIR) end end)
+            end
+            helpMarker("Each preset is its own file in here. To SHARE one, send someone the file; to add someone else's, drop it in this folder - it shows up in the list live, no restart needed.")
+            if #names == 0 then
+                im.TextDisabled("No presets saved yet.")
+            else
+                for _, name in ipairs(names) do
+                    if UIAPPS.del == name then   -- the X asks first, like Reset all to defaults
+                        im.TextColored(im.ImVec4(1.00, 0.82, 0.40, 1.00), "Delete '" .. name .. "'?")
+                        if im.Button("Yes, delete##pdel") then deletePreset(name); UIAPPS.del = nil end
+                        im.SameLine()
+                        if im.Button("Cancel##pdel") then UIAPPS.del = nil end
+                    else
+                        if im.Button("Load##p_" .. name) then loadPreset(name) end
+                        im.SameLine()
+                        if im.Button("X##p_" .. name) then UIAPPS.del = name end
+                        im.SameLine()
+                        im.Text(name)
+                    end
+                end
             end
         end
     end
@@ -2380,16 +3350,37 @@ local function drawSettingsWindow()
     im.SetNextWindowSize(im.ImVec2(430, 0), im.Cond_FirstUseEver)
     if im.Begin("Death Screen", windowOpen) then
         local dirty = false
+        local adv = not UIAPPS.simple
+
+        -- Simple | Advanced (UIAPPS.simple): the view you're in is filled red. Switching only shows
+        -- or hides rows; it never changes a setting.
+        local C, half = UIAPPS.COL, im.GetContentRegionAvailWidth() * 0.5
+        for i = 1, 2 do
+            local here = ((i == 1) == UIAPPS.simple)
+            if i == 2 then im.SameLine(0, 0) end
+            im.PushStyleColor2(im.Col_Button, here and C.on or C.off)
+            im.PushStyleColor2(im.Col_ButtonHovered, here and C.on or C.hover)
+            im.PushStyleColor2(im.Col_ButtonActive, C.on)
+            im.PushStyleColor2(im.Col_Text, here and C.text or C.dim)
+            if im.Button((i == 1) and "Simple##view" or "Advanced##view",
+                         im.ImVec2((i == 1) and half or im.GetContentRegionAvailWidth(), 0)) and not here then
+                UIAPPS.simple = (i == 1)
+                dirty = true
+            end
+            im.PopStyleColor(4)
+        end
 
         if checkbox("Enabled", enabledPtr,
-            "Global master switch for the whole mod. When OFF, nothing happens on a crash at all -- no blackout, no crash blur, no damage vignette. Turn individual effects on/off in their own sections.") then dirty = true end
-        if checkbox("Hide window during death screen", hideUIPtr,
-            "Auto-hides this settings window while a death screen is playing (so it's not in your shot), then reopens it when the blackout ends.") then dirty = true end
-        if checkbox("Hide UI apps during death screen", UIAPPS.hide,
-            "Hides the game's UI apps (minimap, gauges...) while the death screen is playing, then brings them back. The minimap in particular draws on top of the blackout, so it stays visible without this. Turn it off if you already play with your UI apps hidden - otherwise they'll be switched back on after a crash.") then dirty = true end
-        if checkbox("Show even with the game UI hidden", UIAPPS.forceCef,
-            "If you play with the whole game UI turned off (Alt+U), the death screen can't draw at all - it lives inside that UI layer. With this on, the UI layer is switched back on just for the death screen and off again straight after, so you get the blackout without getting your HUD back. Your Alt+U state is left exactly as you had it.") then dirty = true end
-        im.TextDisabled("Tip: right-click any slider to type an exact value.")
+            "Global master switch for the whole mod. When OFF, nothing happens on a crash at all -- no blackout, no crash blur, no damage flash. Turn individual effects on/off in their own sections.") then dirty = true end
+        if adv then
+            if checkbox("Hide window during death screen", hideUIPtr,
+                "Auto-hides this settings window while a death screen is playing (so it's not in your shot), then reopens it when the blackout ends.") then dirty = true end
+            if checkbox("Hide UI apps during death screen", UIAPPS.hide,
+                "Hides the game's UI apps (minimap, gauges...) while the death screen is playing, then brings them back. The minimap in particular draws on top of the blackout, so it stays visible without this. Turn it off if you already play with your UI apps hidden - otherwise they'll be switched back on after a crash.") then dirty = true end
+            if checkbox("Show even with the game UI hidden", UIAPPS.forceCef,
+                "If you play with the whole game UI turned off (Alt+U), the death screen can't draw at all - it lives inside that UI layer. With this on, the UI layer is switched back on just for the death screen and off again straight after, so you get the blackout without getting your HUD back. Your Alt+U state is left exactly as you had it.") then dirty = true end
+            im.TextDisabled("Tip: right-click any slider to type an exact value.")
+        end
         if not settingsKeybindBound() then
             im.TextColored(im.ImVec4(1.00, 0.82, 0.40, 1.00),
                 "Reopen via Options > Controls > Death Screen.")
@@ -2401,76 +3392,109 @@ local function drawSettingsWindow()
         --------------------------------------------------------------------------
         if section("Blackout", true) then
             if checkbox("Enable blackout", blackoutPtr,
-                "Black out the screen after a hard crash (the core death-screen effect). Turn this OFF to keep only the other effects -- e.g. crash blur and the damage vignette -- with no blackout. (The global 'Enabled' switch above still has to be on.)") then dirty = true end
+                "Black out the screen after a hard crash (the core death-screen effect). Turn this OFF to keep only the other effects -- e.g. crash blur and the damage flash -- with no blackout. (The global 'Enabled' switch above still has to be on.)") then dirty = true end
             if slider("dur",  "Blackout length", durationPtr, 0.5, 15.0, "%.1f s",
                 "How long the screen stays fully black. This also sets how long the message and the injury report stay on screen - including when 'Enable blackout' is OFF, where the screen isn't darkened but this still times the message/report.") then dirty = true end
-            if slider("fin",  "Fade to black", fadeInPtr, 0.0, 3.0, "%.2f s",
-                "How fast the screen goes black on impact. 0 = instant.") then dirty = true end
-            if slider("fout", "Fade back in", fadeOutPtr, 0.0, 5.0, "%.2f s",
-                "How gently the screen fades back to normal afterwards.") then dirty = true end
-            if slider("dark", "Darkness", opacityPtr, 0.3, 1.0, "%.2f",
-                "1.0 = fully black. Lower lets a bit of the game show through.") then dirty = true end
-            if checkbox("Scale with crash force", scalePtr,
-                "Bigger crashes get a longer and darker blackout. 'Blackout length' and 'Darkness' above become the maximums. Set a Min equal to its max to not scale that one.") then dirty = true end
-            if scalePtr[0] then
-                if slider("smin", "Min blackout", scaleMinPtr, 0.1, 15.0, "%.1f s",
-                    "Shortest blackout, for a crash that just barely triggers.") then dirty = true end
-                if slider("smindark", "Min darkness", scaleMinDarkPtr, 0.1, 1.0, "%.2f",
-                    "Lightest darkness, for a crash that just barely triggers. Lower = greyer / more see-through on small crashes. Set equal to 'Darkness' to keep it fully black always.") then dirty = true end
-                if slider("sfull", "Full-blast force", scaleFullPtr, 1000.0, 500000.0, "%.0f",
-                    "Crash force at or above which you get the full 'Blackout length' and 'Darkness'. Watch 'Biggest so far' after a big crash to pick a good value.") then dirty = true end
+            if adv then
+                if slider("fin",  "Fade to black", fadeInPtr, 0.0, 3.0, "%.2f s",
+                    "How fast the screen goes black on impact. 0 = instant.") then dirty = true end
+                if slider("fout", "Fade back in", fadeOutPtr, 0.0, 5.0, "%.2f s",
+                    "How gently the screen fades back to normal afterwards.") then dirty = true end
+                if checkbox("Smooth lift on reset", DRIVER.lift,
+                    "When you reset or recover during any blackout (crash, passing out or drowning), the black lifts over the Lift time below instead of vanishing at once, and the game sound fades back with it. Your controls work straight away. Off = it clears at once.") then dirty = true end
+                if DRIVER.lift[0] then
+                    if slider("lift", "Lift time", DRIVER.liftTime, 0.1, 5.0, "%.1f s",
+                        "How long the black takes to lift after a reset or recover. Keep it short if you reset a lot, e.g. in races.") then dirty = true end
+                end
+                if slider("dark", "Darkness", opacityPtr, 0.3, 1.0, "%.2f",
+                    "1.0 = fully black. Lower lets a bit of the game show through.") then dirty = true end
+                if checkbox("Scale blackout with crash force", scalePtr,
+                    "Bigger crashes get a longer and darker blackout. 'Blackout length' and 'Darkness' above become the maximums. Set a Min equal to its max to not scale that one.") then dirty = true end
+                if scalePtr[0] then
+                    if slider("smin", "Min blackout", scaleMinPtr, 0.1, 15.0, "%.1f s",
+                        "Shortest blackout, for a crash that just barely triggers.") then dirty = true end
+                    if slider("smindark", "Min darkness", scaleMinDarkPtr, 0.1, 1.0, "%.2f",
+                        "Lightest darkness, for a crash that just barely triggers. Lower = greyer / more see-through on small crashes. Set equal to 'Darkness' to keep it fully black always.") then dirty = true end
+                    if slider("sfull", "Blackout full-blast force", scaleFullPtr, 1000.0, 500000.0, "%.0f",
+                        "Crash force at or above which you get the full 'Blackout length' and 'Darkness'. Watch 'Biggest so far' after a big crash to pick a good value.") then dirty = true end
+                end
             end
-            if drawSoundCut() then dirty = true end   -- Cut game sound + audio-return (own function: keeps upvalues under Lua's 60 limit)
+            if drawEdges(adv) then dirty = true end   -- Tinted edges while black (own function: keeps upvalues under Lua's 60 limit)
             if checkbox("Block controls while dead", DRIVER.block,
                 "While the death screen is up, your steering, throttle, brake, clutch and parking brake do nothing: the car coasts with the pedals released and the steering let go, and the parking brake stays as it was. Everything else still works (reset, recover, camera, menus, gears, lights...). You get control back as the screen starts to clear, and anything you're still holding works straight away.") then dirty = true end
+            if checkbox("Hazard lights after a crash", DRIVER.hazards,
+                "When a crash or passing out upside down sets off the death screen, your car's hazard lights come on (the same switch as the hazard key). Resetting switches them off, like it always does. The Test button leaves them alone. These are your car's real lights, so other players online will likely see them.") then dirty = true end
         end
 
         --------------------------------------------------------------------------
         if section("When it triggers", true) then
-            if slider("sev", "Crash severity", thresholdPtr, 500.0, 500000.0, "%.0f",
-                "How hard a crash has to be to trigger. Higher = only bigger crashes count. Use the readout below to tune it.") then dirty = true end
-            if slider("spd", "Min speed", minSpeedPtr, 0.0, 60.0, "%.0f km/h",
-                "Won't trigger unless you were going at least this fast. Blocks false alarms from fire or slow crushing.") then dirty = true end
-            if checkbox("Needs a sudden stop", STOP.on,
-                "Only count a crash that really stops you hard: you have to lose a lot of speed in a split second, like in a real crash. Crash damage on its own depends on the car (a heavy truck racks up big numbers from a slow bump), so this stops small knocks from killing you and feels the same in every car. Off = crash damage alone decides.") then dirty = true end
-            if STOP.on[0] then
-                if slider("stopkmh", "Sudden stop", STOP.kmh, 5.0, 150.0, "%.0f km/h",
-                    "How much speed you must lose in a split second (0.15 s) for it to count. 25 = a proper crash. Lower = more crashes count, higher = only brutal ones. Watch 'Biggest sudden stop' below to tune it.") then dirty = true end
+            -- Crash sensitivity: Low / Medium / High set Crash severity + Sudden stop together
+            -- (STOP.LEVELS); "Custom" (greyed) when the two numbers match no level
+            local lv = 3
+            for i, L in ipairs(STOP.LEVELS) do
+                if math.abs(thresholdPtr[0] - L.th) < 0.5 and math.abs(STOP.kmh[0] - L.kmh) < 0.05 then lv = i - 1 end
+            end
+            STOP.lvl[0] = lv
+            im.Text("Crash sensitivity:"); im.SameLine()
+            local pick = im.RadioButton2("Low##sens", STOP.lvl, 0)
+            im.SameLine(); if im.RadioButton2("Medium##sens", STOP.lvl, 1) then pick = true end
+            im.SameLine(); if im.RadioButton2("High##sens", STOP.lvl, 2) then pick = true end
+            if lv == 3 then
+                im.SameLine(); im.BeginDisabled(); im.RadioButton2("Custom##sens", STOP.lvl, 3); im.EndDisabled()
+            end
+            im.SameLine(); helpMarker("How big a crash has to be for the death screen. Low: only big crashes count. High: smaller crashes count too. Medium is the default. Each level sets Crash severity and Sudden stop together (both in the Advanced view); Min speed and 'Needs a sudden stop' stay as they are. Custom: you've set those two numbers yourself, and picking a level replaces them.")
+            local L = pick and STOP.LEVELS[STOP.lvl[0] + 1]
+            if L then thresholdPtr[0] = L.th; STOP.kmh[0] = L.kmh; dirty = true end
+            if adv then
+                if slider("sev", "Crash severity", thresholdPtr, 500.0, 500000.0, "%.0f",
+                    "How hard a crash has to be to trigger. Higher = only bigger crashes count. Use the readout below to tune it. (Crash sensitivity above sets this and Sudden stop together.)") then dirty = true end
+                if slider("spd", "Min speed", minSpeedPtr, 0.0, 60.0, "%.0f km/h",
+                    "Won't trigger unless you were going at least this fast. Blocks false alarms from fire or slow crushing.") then dirty = true end
+                if checkbox("Needs a sudden stop", STOP.on,
+                    "Only count a crash that really stops you hard: you have to lose a lot of speed in a split second, like in a real crash. Crash damage on its own depends on the car (a heavy truck racks up big numbers from a slow bump), so this stops small knocks from killing you and feels the same in every car. Off = crash damage alone decides.") then dirty = true end
+                if STOP.on[0] then
+                    if slider("stopkmh", "Sudden stop", STOP.kmh, 5.0, 150.0, "%.0f km/h",
+                        "How much speed you must lose in a split second (0.15 s) for it to count. 25 = a proper crash. Lower = more crashes count, higher = only brutal ones. Watch 'Biggest sudden stop' below to tune it.") then dirty = true end
+                end
             end
             if checkbox("Pass out when upside down", PASSOUT.on,
                 "A second way to trigger the blackout: if you're left upside down (on the roof) for long enough, the driver passes out. The black screen HOLDS until you're flipped back over or you reset. No crash needed. Works even with 'Enable blackout' OFF (pass-out blackouts without crash blackouts) - only the global 'Enabled' has to be on.") then dirty = true end
             if PASSOUT.on[0] then
                 if slider("fliptime", "Upside-down time", PASSOUT.time, 1.0, 30.0, "%.1f s",
                     "How long you have to be upside down before you pass out. Righting the car resets the timer.") then dirty = true end
-                if slider("flipang", "Upside-down angle", PASSOUT.angle, 90.0, 170.0, "%.0f deg",
-                    "How far the car must tip before it counts as upside down. 90 = resting on its side, 170 = must be almost dead upside down. Default 120 = well onto the roof. Lower = passes out more easily.") then dirty = true end
-                if slider("flipfin", "Pass-out fade", PASSOUT.fadeIn, 0.0, 5.0, "%.1f s",
-                    "How slowly the screen fades to black as you pass out. Unlike a crash (a sudden snap), this is a gradual faint. 0 = instant.") then dirty = true end
-                if slider("flipfout", "Come-to fade", PASSOUT.fadeOut, 0.0, 5.0, "%.1f s",
-                    "How slowly your vision returns when you're flipped back over or reset. 0 = instant.") then dirty = true end
-                if checkbox("Play death sound on pass-out", PASSOUT.playSound,
-                    "When you pass out from being upside down, also play a sound (crashes still use the main Death sound). Off = stay silent on a pass-out. Needs 'Death sound' turned on under Effects.") then dirty = true end
-                if PASSOUT.playSound[0] then
-                    if SND.pick("Pass-out sound", PASSOUT.soundBuf, "(same as Death sound)") then dirty = true end
-                    helpMarker("Optional: a DIFFERENT sound for passing out, e.g. faint.ogg, from the same sounds folder as the Death sound (its 'Open sounds folder' button is under Effects). '(same as Death sound)' reuses your main Death sound.")
-                    local ps = ffi.string(PASSOUT.soundBuf)
-                    if ps == "" then ps = ffi.string(soundEventBuf) end
-                    if ps ~= "" and not SND.isFile(ps) then   -- built-in "event:" sounds only (files: Intercom volume)
-                        if slider("flipvol", "Pass-out volume", PASSOUT.soundVol, 0.0, 3.0, "%.2f",
-                            "How loud the pass-out sound plays (1.0 = normal). Separate from the crash Death sound's volume.") then dirty = true end
-                    end
+                if adv then
+                    if slider("flipang", "Upside-down angle", PASSOUT.angle, 90.0, 170.0, "%.0f deg",
+                        "How far the car must tip before it counts as upside down. 90 = resting on its side, 170 = must be almost dead upside down. Default 120 = well onto the roof. Lower = passes out more easily.") then dirty = true end
+                    if slider("flipfin", "Pass-out fade", PASSOUT.fadeIn, 0.0, 5.0, "%.1f s",
+                        "How slowly the screen fades to black as you pass out. Unlike a crash (a sudden snap), this is a gradual faint. 0 = instant.") then dirty = true end
+                    if slider("flipfout", "Pass-out come-to fade", PASSOUT.fadeOut, 0.0, 5.0, "%.1f s",
+                        "How slowly your vision returns when you're flipped back over or reset. 0 = instant.") then dirty = true end
                 end
             end
-            if slider("protect", "Respawn protection", DRIVER.protect, 0.0, 30.0, "%.1f s",
-                "After you reset, recover, spawn or switch cars, no death screen for this long - e.g. when someone rear-ends you right after you respawn online. It also holds back slow-mo and passing out. The crash blur and damage flash still show. 0 = off.") then dirty = true end
-            im.Dummy(im.ImVec2(0, 3))
-            im.Text(string.format("Current crash force: %.0f", recentDamage))
-            im.Text(string.format("Biggest so far: %.0f", peakDamage))
-            im.SameLine()
-            if im.Button("Reset##peak") then peakDamage = 0; STOP.best = 0 end
-            helpMarker("Do a light tap and note the biggest number, then a real crash and note that. Set 'Crash severity' between the two. Clears when you reset your vehicle.")
-            im.Text(string.format("Biggest sudden stop: %.0f km/h", STOP.best))
-            helpMarker("The most speed you lost in a split second since your last reset. A light tap shows a small number, a real crash a big one - set 'Sudden stop' between them.")
+            if checkbox("Drowning blackout", PASSOUT.drown,
+                "If nearly your whole car is under water for long enough, the screen slowly fades to black and stays black until you reset, recover, or the car gets out of the water. Getting out brings your vision back with the recovery blur, like after passing out. If you crash into the water, the crash blackout's sound waits while the car is in the water; if the car is still under water when that blackout is about to end, it just stays black. No hazard lights. Only your own car: on foot nothing happens. Off = the mod doesn't check for water at all.") then dirty = true end
+            if PASSOUT.drown[0] then
+                if slider("drowntime", "Underwater time", PASSOUT.drownTime, 1.0, 30.0, "%.1f s",
+                    "How long nearly the whole car has to be under water before the screen starts fading. Getting out of the water starts the count again.") then dirty = true end
+                if adv then
+                    if slider("drownfin", "Drowning fade", PASSOUT.drownFadeIn, 0.0, 10.0, "%.1f s",
+                        "How slowly the screen fades to black as you drown. 0 = instant.") then dirty = true end
+                    if slider("drownfout", "Drowning come-to fade", PASSOUT.drownFadeOut, 0.0, 5.0, "%.1f s",
+                        "How slowly your vision comes back when the car gets out of the water. 0 = instant.") then dirty = true end
+                end
+            end
+            if adv then
+                if slider("protect", "Respawn protection", DRIVER.protect, 0.0, 30.0, "%.1f s",
+                    "After you reset, recover, spawn or switch cars, no death screen for this long - e.g. when someone rear-ends you right after you respawn online. It also holds back slow-mo, passing out and drowning. The crash blur and damage flash still show. 0 = off.") then dirty = true end
+                im.Dummy(im.ImVec2(0, 3))
+                im.Text(string.format("Current crash force: %.0f", recentDamage))
+                im.Text(string.format("Biggest so far: %.0f", peakDamage))
+                im.SameLine()
+                if im.Button("Reset##peak") then peakDamage = 0; STOP.best = 0 end
+                helpMarker("Do a light tap and note the biggest number, then a real crash and note that. Set 'Crash severity' between the two. Clears when you reset your vehicle.")
+                im.Text(string.format("Biggest sudden stop: %.0f km/h", STOP.best))
+                helpMarker("The most speed you lost in a split second since your last reset. A light tap shows a small number, a real crash a big one - set 'Sudden stop' between them.")
+            end
         end
 
         --------------------------------------------------------------------------
@@ -2478,7 +3502,7 @@ local function drawSettingsWindow()
         if drawInjury() then dirty = true end    -- Injury report section (own function, same reason)
 
         --------------------------------------------------------------------------
-        if drawEffects() then dirty = true end   -- Effects + Damage vignette (own function: keeps upvalues under Lua's 60 limit)
+        if drawEffects() then dirty = true end   -- Effects, Sound, Heartbeat and tinnitus, Damage flash (own function: keeps upvalues under Lua's 60 limit)
 
         --------------------------------------------------------------------------
         im.Separator()
@@ -2487,7 +3511,7 @@ local function drawSettingsWindow()
             triggerDeathScreen(true)
         end
 
-        if lastReason ~= "" then
+        if adv and lastReason ~= "" then
             im.Dummy(im.ImVec2(0, 2))
             im.TextDisabled("Last trigger: " .. lastReason)
         end
@@ -2504,6 +3528,37 @@ local function drawSettingsWindow()
             end
             im.SameLine()
             if im.Button("Cancel") then resetConfirm = false end
+        end
+
+        --------------------------------------------------------------------------
+        -- Footer: version + the official download pages (M.OFFICIAL). A note under a
+        -- link says when a button didn't work; "Copied." clears itself after ~2.5 s.
+        im.Dummy(im.ImVec2(0, 6))
+        im.Separator()
+        im.TextDisabled("Death Screen v" .. M.VERSION .. " - official downloads:")
+        for i, link in ipairs(M.OFFICIAL) do
+            im.TextDisabled("  " .. link.name)
+            if link.canOpen then
+                im.SameLine()
+                if im.SmallButton("Open##dsLink" .. i) then
+                    -- openWebBrowser: the call the game's own menus use for web links
+                    local ok = pcall(openWebBrowser, link.url)
+                    link.note, link.noteUntil = nil, nil
+                    if not ok then
+                        link.note = "Couldn't open your browser - use Copy link."
+                        log('W', "DeathScreen", "Couldn't open the browser for " .. link.url)
+                    end
+                end
+            end
+            im.SameLine()
+            if im.SmallButton("Copy link##dsLink" .. i) then
+                local ok = pcall(setClipboard, link.url)
+                link.note = ok and "Copied." or "Couldn't copy the link."
+                link.noteUntil = ok and (os.clock() + 2.5) or nil
+            end
+            if link.note and (not link.noteUntil or os.clock() < link.noteUntil) then
+                im.TextDisabled("    " .. link.note)
+            end
         end
 
         if dirty or sectionDirty then saveSettings(); sectionDirty = false end
@@ -2529,6 +3584,10 @@ local function drawFirstRunNotice()
     im.SetNextWindowSize(im.ImVec2(360, 0), im.Cond_Always)
     if im.Begin("Death Screen - quick setup") then
         im.TextWrapped("This window opened automatically the first time. To reopen it after you close it, bind a key to 'Death Screen: Settings' under Options > Controls > Death Screen.")
+        if UIAPPS.simple then   -- (a player updating from 1.0.5 starts in Advanced: then it would be wrong)
+            im.Dummy(im.ImVec2(0, 4))
+            im.TextWrapped("The settings start in Simple view. Switch to Advanced at the top of the settings window to see every setting.")
+        end
         im.Dummy(im.ImVec2(0, 8))
         if im.Button("Open controls") then
             pcall(function()
@@ -2556,10 +3615,11 @@ end
 --------------------------------------------------------------------------------
 -- LIFECYCLE
 --------------------------------------------------------------------------------
-local function hideOverlayJS()
+-- lift = seconds to lift the black over (nil = clear it at once)
+local function hideOverlayJS(lift)
     pcall(function()
         if uiInstalled and be and be.executeJS then
-            be:executeJS("window.__DeathScreen && window.__DeathScreen.hide();")
+            be:executeJS("window.__DeathScreen && window.__DeathScreen.hide(" .. math.floor((lift or 0) * 1000 + 0.5) .. ");")
         end
     end)
 end
@@ -2600,21 +3660,27 @@ end
 -- fully tear down an active death screen: clear the black overlay, restore audio
 -- and time scale, stop the sting, and bring the window back. Safe to call anytime
 -- (each piece no-ops if it wasn't active). Used when the player resets/recovers.
-local function cancelDeathScreen()
-    hideOverlayJS()
+-- lift = seconds over which the black lifts and the game sound comes back ("Smooth lift on
+-- reset"); nil = both at once (smooth lift off, level end, mod off). Everything else ends at
+-- once either way: the death screen is over, so the controls work while the black lifts.
+local function cancelDeathScreen(lift)
+    hideOverlayJS(lift)
     isShowing = false
     heldActive = false
+    PASSOUT.drowning = false
+    PASSOUT.waitT = 0
     activeTimer = 0
     soundBackTimer = 0
-    soundBackFadeTimer = 0
-    unmuteGame()
+    SND.back(lift)           -- the game sound: back over the lift, or at once
+    SND.muf.lift(lift)       -- muffled hearing: off as the sound comes back over the lift (at a fifth), or at once
     restoreSpeed()
     stopDeathSound()
+    SND.hush(lift)           -- heartbeat / ringing: fade out with the lift, and no heartbeat for this blackout
     blurActive = false
     blurLevel = 0            -- stop the blur (it's per-frame, nothing else to undo)
     recoveryBlurLevel = 0
     recoveryBlurArmed = false
-    restoreHiddenUI()
+    restoreHiddenUI(lift and lift + 0.15)   -- the game's UI apps only once the black is gone
     DRIVER.unblock()         -- give the controls back (reset, map change, mod off...)
 end
 
@@ -2663,21 +3729,24 @@ end
 -- end a held passout blackout: fade the black back out, regain vision, return audio
 local function releasePassout()
     if not heldActive then return end
+    local drowned = PASSOUT.drowning   -- drowning has its own Come-to fade and sound fade-in
     heldActive = false
+    PASSOUT.drowning = false
     isShowing  = false
     flipTimer  = 0
+    local fadeOut = drowned and PASSOUT.drownFadeOut[0] or PASSOUT.fadeOut[0]
     pcall(function()
         be:executeJS("window.__DeathScreen && window.__DeathScreen.release(" ..
-            math.floor(PASSOUT.fadeOut[0] * 1000 + 0.5) .. ");")
+            math.floor(fadeOut * 1000 + 0.5) .. ");")
     end)
     if recoveryBlurPtr[0] then fireRecoveryBlur() end   -- vision returns as the black lifts
-    if soundCutActive then                              -- bring the muted audio back (swell if set)
-        local fade = soundBackFadePtr[0]
-        if fade > 0 then soundBackFadeDur = fade; soundBackFadeTimer = fade else unmuteGame() end
+    SND.onWake()                                        -- the heartbeat as you come to (and muffled hearing's sound back)
+    if not SND.muf.phase then
+        SND.back(drowned and PASSOUT.drownSndBack[0] or soundBackFadePtr[0])   -- bring the muted audio back (swell if set)
     end
-    -- the black is still easing out over PASSOUT.fadeOut here, so hold the game's UI back
-    -- until it's actually gone (+ a beat) instead of popping it in over the fade
-    restoreHiddenUI(PASSOUT.fadeOut[0] + 0.15)
+    -- the black is still easing out here, so hold the game's UI back until it's actually
+    -- gone (+ a beat) instead of popping it in over the fade
+    restoreHiddenUI(fadeOut + 0.15)
     cooldownTimer = RETRIGGER_COOLDOWN
 end
 
@@ -2685,8 +3754,17 @@ local function updateFlipout(dt)
     local thr = math.cos(PASSOUT.angle[0] * math.pi / 180)   -- up.z below this = "upside down"
     -- holding a passout blackout: release the instant we're flipped back (or lose the vehicle)
     if heldActive then
+        if PASSOUT.drowning then return end   -- a drowning blackout lifts out of the water (PASSOUT.updateDrown)
         local z = readUpZ()
-        if (not z) or z > thr + FLIP_HYST then releasePassout() end
+        if (not z) or z > thr + FLIP_HYST then
+            if z and PASSOUT.under then   -- flipped back, but still under water: stays black, as drowning
+                PASSOUT.drowning = true
+                PASSOUT.handSound()
+                lastReason = "drowned (underwater)"
+                return
+            end
+            releasePassout()
+        end
         return
     end
     if not (enabledPtr[0] and PASSOUT.on[0]) or isShowing or cooldownTimer > 0 or DRIVER.left > 0 then   -- passout is independent of 'Enable blackout'
@@ -2706,6 +3784,161 @@ local function updateFlipout(dt)
     end
 end
 
+-- "Drowning blackout": once (nearly) the whole car has been under water for drownTime
+-- seconds, fade slowly to black and HOLD it like the pass-out, until a reset or recover
+-- (cancelDeathScreen) or the car is out of the water, which brings you round the way a
+-- pass-out does (releasePassout). A crash blackout about to lift with the car in the water
+-- stays black instead and waits up to drownTime for the car to go under, then carries on as
+-- the drowning blackout (or lifts as it would have); a pass-out flipped back under water
+-- stays black as the drowning blackout too.
+-- Only the player's own car, only while the setting is on (off = no water checks at all),
+-- never on foot (walking mode drives a "unicycle" vehicle). The check runs in the car's own
+-- Lua a few times a second: one node first (its reference node, low in the middle), the
+-- whole car only while that one is wet. The car answers with the share of its nodes under
+-- water (M.onWater). The command only uses locals, so the game logs no new globals.
+-- Its fade to black, Come-to fade and sound are its own settings (PASSOUT.drown*).
+PASSOUT.UNDER = 0.9        -- this share of the car's nodes under water counts as under water
+PASSOUT.OUT   = 0.5        -- below this share it's out of the water again (the gap stops flicker)
+PASSOUT.waitT = 0          -- >0: a crash blackout kept black in the water, seconds left to go under
+PASSOUT.WATER_CMD = [[
+    local ref = v and v.data and v.data.refNodes and v.data.refNodes[0] and v.data.refNodes[0].ref
+    local wet = 0
+    if ref and obj:inWater(ref) then
+        local n, w = 0, 0
+        for _, node in pairs(v.data.nodes) do
+            if node.cid then
+                n = n + 1
+                if obj:inWater(node.cid) then w = w + 1 end
+            end
+        end
+        if n > 0 then wet = w / n end
+    end
+    obj:queueGameEngineLua('if extensions.DeathScreen and extensions.DeathScreen.onWater then extensions.DeathScreen.onWater(' .. obj:getId() .. ',' .. string.format('%.3f', wet) .. ') end')
+]]
+-- forget the water state; vid = the car checked from now on (nil = none)
+PASSOUT.dry = function(vid)
+    PASSOUT.vid, PASSOUT.under, PASSOUT.underT, PASSOUT.pollT, PASSOUT.wet = vid, false, 0, 0, 0
+end
+-- A crash blackout's "Hear game before you recover" waits while the car is in the water
+-- (its reference node, low in the middle, is wet) and the blackout could still be kept as the drowning
+-- blackout, so the sound never comes back just to be cut again. It comes back once that's
+-- settled: the black starts lifting (not kept, or the wait for the car to go under is over),
+-- or the car is out of the water. Kept as the drowning blackout, it stays cut
+-- (soundBackTimer = 0 at the hand-over).
+PASSOUT.waitSound = function()
+    return PASSOUT.vid ~= nil and (PASSOUT.wet or 0) > 0 and isShowing and not heldActive
+        and not PASSOUT.forced and activeTimer > fadeOutPtr[0] + 0.25
+end
+-- A blackout that becomes the drowning blackout (a crash blackout kept black, a pass-out
+-- flipped back under water) follows the drowning's sound settings from then on: cut = the
+-- sound stays cut (if it wasn't, it fades out now; if it was on its way back, it fades out
+-- again from there); not cut = it comes back. With Muffled hearing it's muffled again until
+-- you come to from the drowning, and not cut = at muffled hearing's drop (SND.muf.drop).
+PASSOUT.handSound = function()
+    if SND.muf.on[0] then SND.muf.phase = "hold" end
+    if PASSOUT.drownCut[0] then
+        -- a death sound FILE still playing keeps its channels on (muteGame's keepFile): one in
+        -- the UI page may still fail over to the intercom
+        if not soundCutActive then muteGame((SND.ic or SND.web) and "(file)" or "", PASSOUT.drownSndOut[0])
+        elseif soundBackFadeTimer > 0 or SND.level > 0 then   -- (or at muffled hearing's drop)
+            soundBackFadeTimer = 0
+            local t = PASSOUT.drownSndOut[0]
+            if t > 0 then SND.outDur, SND.outT = t / math.max(0.01, SND.level), t
+            else setGameVolumeScale(0) end
+        end
+    elseif SND.muf.phase then
+        SND.muf.drop()
+    elseif soundCutActive then
+        SND.back(PASSOUT.drownSndBack[0])
+    end
+end
+-- how much of the car is under water, for the log
+PASSOUT.pct = function() return math.floor((PASSOUT.wet or 0) * 100 + 0.5) .. "%" end
+-- the crash blackout carries on as the drowning blackout: black until the car is out of the
+-- water or a reset, with the drowning's sound settings
+PASSOUT.handOver = function()
+    PASSOUT.waitT = 0
+    heldActive, PASSOUT.drowning = true, true
+    soundBackTimer = 0
+    PASSOUT.handSound()
+    lastReason = "drowned (underwater)"
+    log('I', "DeathScreen", "The car is under water (" .. PASSOUT.pct() .. "): the crash blackout carries on as the drowning blackout.")
+end
+-- the car didn't go under in time (or it's out of the water, or the water checks stopped):
+-- the black lifts the way it would have, from now
+PASSOUT.lift = function(why)
+    PASSOUT.waitT = 0
+    activeTimer = math.min(activeTimer, fadeOutPtr[0] + 0.25)
+    SND.js("release(" .. math.floor(fadeOutPtr[0] * 1000 + 0.5) .. ")")
+    log('I', "DeathScreen", "Crash blackout in the water: " .. why .. ", so the black lifts.")
+end
+PASSOUT.updateDrown = function(dt)
+    local veh, vid = nil, nil
+    if enabledPtr[0] and PASSOUT.drown[0] then
+        veh = be:getPlayerVehicle(0)
+        if veh and veh:getJBeamFilename() ~= "unicycle" then vid = be:getPlayerVehicleID(0) end
+    end
+    if vid ~= PASSOUT.vid then
+        -- setting off, on foot, or another car now: a drowning blackout can't tell any more
+        -- when you're out of the water, so it lifts
+        if heldActive and PASSOUT.drowning then releasePassout() end
+        if PASSOUT.waitT > 0 then PASSOUT.lift("the water checks stopped") end
+        PASSOUT.dry(vid)
+    end
+    if not vid then return end
+    PASSOUT.pollT = PASSOUT.pollT - (dt or 0)
+    if PASSOUT.pollT <= 0 then
+        PASSOUT.pollT = 0.25
+        pcall(function() veh:queueLuaCommand(PASSOUT.WATER_CMD) end)
+    end
+    if heldActive and PASSOUT.drowning then
+        if not PASSOUT.under then releasePassout() end   -- out of the water: come to, like after a pass-out
+        return
+    end
+    if PASSOUT.under then PASSOUT.underT = PASSOUT.underT + (dt or 0) end
+    if isShowing then
+        if heldActive or PASSOUT.forced then return end   -- a pass-out, or the Test button's: never kept
+        if PASSOUT.waitT > 0 then
+            -- kept black in the water: once the car is under, it's the drowning blackout;
+            -- out of the water, or not under within the Underwater time, the black lifts
+            PASSOUT.waitT = PASSOUT.waitT - (dt or 0)
+            if PASSOUT.under then PASSOUT.handOver()
+            elseif PASSOUT.wet <= 0 then PASSOUT.lift("the car is out of the water")
+            elseif PASSOUT.waitT <= 0 then
+                PASSOUT.lift("the car wasn't under within " .. string.format("%.1f", PASSOUT.drownTime[0]) .. " s (" .. PASSOUT.pct() .. ")")
+            end
+        elseif PASSOUT.wet > 0 and activeTimer <= fadeOutPtr[0] + 0.55
+                and activeTimer > fadeOutPtr[0] + 0.25 then
+            -- a crash blackout about to lift (in the last 0.3 s before its fade-out starts) with
+            -- the car in the water: it stays black (one blackout, never black, lifting, black
+            -- again), as the drowning blackout if the car is under, else until it is (onUpdate
+            -- doesn't count the blackout down meanwhile). Never once the black has started
+            -- lifting, and never the Test button's.
+            SND.js("hold()")
+            if PASSOUT.under then PASSOUT.handOver()
+            else
+                PASSOUT.waitT = PASSOUT.drownTime[0]
+                log('I', "DeathScreen", "Crash blackout in the water (" .. PASSOUT.pct() .. " under): kept black for up to "
+                    .. string.format("%.1f", PASSOUT.drownTime[0]) .. " s for the car to go under.")
+            end
+        end
+        return
+    end
+    if not PASSOUT.under or PASSOUT.underT < PASSOUT.drownTime[0] or cooldownTimer > 0 or DRIVER.left > 0 then return end
+    lastReason = "drowned (underwater)"
+    triggerDeathScreen(false, nil, true, nil, true)   -- held, slow fade, no hazard lights
+end
+M.onWater = function(vid, wet)   -- the car's answer to PASSOUT.WATER_CMD
+    if vid ~= PASSOUT.vid then return end   -- a late answer from a car we no longer check
+    wet = tonumber(wet) or 0
+    PASSOUT.wet = wet   -- > 0: the car is in the water at all (PASSOUT.waitSound)
+    if wet >= PASSOUT.UNDER then
+        PASSOUT.under = true
+    elseif wet < PASSOUT.OUT then
+        PASSOUT.under, PASSOUT.underT = false, 0
+    end
+end
+
 local function onUpdate(dtReal)
     if deactivated then
         -- our mod was disabled: stop everything and unload ourselves (deferred here so
@@ -2716,13 +3949,15 @@ local function onUpdate(dtReal)
     end
     updateDetection(dtReal)
     updateFlipout(dtReal)
+    PASSOUT.updateDrown(dtReal)
     updateDamageVignette(dtReal)
     updateBlur(dtReal)
     -- keep a rolling pre-crash node snapshot while driving fast enough to crash (deform direction);
     -- free when the injury report is off, when parked/slow, or while a death screen is up
     if windowOpen[0] then   -- live-refresh the preset list from the Presets/ folder while the window is open
         presetPollT = presetPollT - (dtReal or 0)
-        if presetPollT <= 0 then presetPollT = 1.0; refreshPresets() end
+        -- (and the "Not in the sounds folder" notes: a file just added clears its note)
+        if presetPollT <= 0 then presetPollT = 1.0; refreshPresets(); SND.ok = {} end
     end
     if INJ.on[0] and INJ.deform[0] and not isShowing and DEF.speed > 8 then   -- low gate: slow door-hit lineups still get a snapshot
         DEF.snapT = DEF.snapT - (dtReal or 0)
@@ -2736,12 +3971,17 @@ local function onUpdate(dtReal)
     -- senses-before-vision: bring the game audio back while the screen is still black
     if soundBackTimer > 0 then
         soundBackTimer = soundBackTimer - (dtReal or 0)
-        if soundBackTimer <= 0 then
+        if soundBackTimer <= 0 and PASSOUT.waitSound() then
+            soundBackTimer = 0.01         -- in the water: waits until it's settled whether you drown
+        elseif soundBackTimer <= 0 then
             soundBackTimer = 0
             local fade = soundBackFadePtr[0]
-            if fade > 0 then
+            if SND.muf.phase == "hold" then
+                SND.muf.back()            -- muffled hearing: back its own way, over Hearing returns over
+            elseif fade > 0 then
                 soundBackFadeDur = fade   -- swell it back in over this many seconds
                 soundBackFadeTimer = fade
+                SND.sq = false
             else
                 unmuteGame()              -- instant: hear the world again at once
             end
@@ -2760,22 +4000,35 @@ local function onUpdate(dtReal)
             soundBackFadeTimer = 0
             unmuteGame()                  -- finished: snap to the exact saved volumes, clear the cut
         else
-            setGameVolumeScale(1 - soundBackFadeTimer / soundBackFadeDur)
+            local x = 1 - soundBackFadeTimer / soundBackFadeDur
+            setGameVolumeScale(SND.sq and x * x or x)   -- (muffled hearing's: quiet a while, then faster)
         end
+    end
+    -- fade the game audio out (a drowning blackout set to fade it instead of cutting it)
+    if SND.outT > 0 then
+        SND.outT = SND.outT - (dtReal or 0)
+        setGameVolumeScale(math.max(0, SND.outT / SND.outDur))
     end
 
     if isShowing and not heldActive then   -- a held passout doesn't tick down; it's released by updateFlipout
-        activeTimer = activeTimer - (dtReal or 0)
+        if PASSOUT.waitT <= 0 then             -- (kept black in the water: it waits, PASSOUT.updateDrown)
+            activeTimer = activeTimer - (dtReal or 0)
+        end
         -- fire the recovery blur right as the black starts lifting (the fade-back phase),
         -- so the world is blurry as it appears and then sharpens = regaining vision
         if recoveryBlurArmed and activeTimer <= fadeOutPtr[0] + 0.25 then
             fireRecoveryBlur()
         end
+        if SND.wake and activeTimer <= fadeOutPtr[0] + 0.25 then
+            SND.onWake()          -- the heartbeat, at the same moment: you're coming to
+        end
         if activeTimer <= 0 then
             isShowing = false
             soundBackTimer = 0
-            soundBackFadeTimer = 0
-            unmuteGame()          -- restore audio when the blackout ends
+            if not (SND.sq and soundBackFadeTimer > 0) then   -- (muffled hearing's carries on coming back)
+                soundBackFadeTimer = 0
+                unmuteGame()      -- restore audio when the blackout ends
+            end
             cooldownTimer = RETRIGGER_COOLDOWN
             restoreHiddenUI()     -- bring the settings window back if we hid it
         end
@@ -2880,9 +4133,13 @@ end
 -- Resetting/recovering the vehicle ends an active death screen: cut the sting,
 -- bring the audio + time scale back, clear the black screen, and reopen the
 -- window if we hid it. Also resets the tuning peak so the next run reads fresh.
+-- With "Smooth lift on reset" the black lifts and the audio comes back over its Lift time.
+-- A recover (rewind) fires this at its start and again when it ends: the second one just
+-- carries on from where the lift and the audio are.
 local function onVehicleResetted(vid)
     if vid ~= be:getPlayerVehicleID(0) then return end
-    cancelDeathScreen()
+    cancelDeathScreen(DRIVER.lift[0] and DRIVER.liftTime[0] or nil)   -- "Smooth lift on reset"
+    PASSOUT.dry(PASSOUT.vid)   -- drowning: the time under water starts again
     DRIVER.protectNow()   -- respawn protection starts now
     peakDamage = 0
     dmgWindow = {}
@@ -2917,7 +4174,10 @@ M.toggleEnabled = function()
 end
 
 M.onUpdate = onUpdate
-M.onPreRender = renderBlur           -- applies the full-screen crash blur each render frame
+M.onPreRender = function(dtReal)    -- each render frame: the full-screen crash blur, and muffled hearing
+    renderBlur()
+    SND.muf.apply()                  -- (after the game's core_sounds: M.dependencies)
+end
 M.onExtensionLoaded = onExtensionLoaded
 M.onDeformResult = onDeformResult   -- async deform-direction result from the vehicle
 M.onExtensionUnloaded = onExtensionUnloaded
@@ -2927,7 +4187,9 @@ M.onClientEndMission = onClientEndMission
 M.onModDeactivated = onModDeactivated   -- shut down cleanly when our mod is disabled
 -- the game's UI page was (re)loaded: our injected overlay is gone with the old page, so
 -- re-inject it on the next gameplay frame (else it only worked until the first UI reload)
-M.onUiReady = function() uiInstalled = false end
+M.onUiReady = function() uiInstalled = false; SND.preKey = "" end   -- (the new page has no sounds loaded yet either)
+-- the UI page couldn't play a death sound file: GE plays it on the intercom (SND.failed)
+M.soundFailed = function(id, why) SND.failed(id, why) end
 M.onInit = function() setExtensionUnloadMode(M, "manual") end
 
 return M

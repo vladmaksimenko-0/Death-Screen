@@ -1,21 +1,79 @@
-MIT License
+Death Screen - BeamNG.drive mod
+Copyright (c) 2026 Vlad Maksimenko. All rights reserved.
 
-Copyright (c) 2026 Vlad Maksimenko
+This license applies to version 1.0.6 and every later version.
+Versions 1.0.5 and earlier were released under the MIT License and
+remain under it.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Official download sources:
+  - BeamNG.drive repository: https://www.beamng.com/resources/death-screen.38590/
+  - GitHub: https://github.com/vladmaksimenko-0/Death-Screen
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Any copy obtained from anywhere else, other than a multiplayer server
+or a derivative mod as allowed below, is unofficial and unauthorized.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+
+YOU MAY:
+
+  1. Download the mod from the official sources above, or a
+     derivative mod from its page on the BeamNG.drive repository,
+     or receive either from a multiplayer server (point 2), and use
+     it in BeamNG.drive, in singleplayer or multiplayer.
+  2. Include an unmodified copy of the mod, or of a derivative mod
+     published as allowed in point 7, on a multiplayer server you run
+     (for example BeamMP), so that it is sent to players who join.
+  3. Modify the mod for your own personal use.
+  4. Fork the GitHub repository and submit pull requests to the
+     official repository.
+  5. Share your own settings presets (.json files).
+  6. Feature the mod in videos, streams and screenshots.
+  7. Publish your own mod based on Death Screen on the official
+     BeamNG.drive repository (https://www.beamng.com/resources/),
+     following the rules under "MODS BASED ON DEATH SCREEN" below.
+
+
+MODS BASED ON DEATH SCREEN
+
+A "derivative mod" is a mod that uses code or files from Death Screen.
+If you publish one on the BeamNG.drive repository:
+
+  1. Credit it as based on "Death Screen by Vlad Maksimenko", with a
+     link to the official BeamNG.drive repository page above, both in
+     the mod's description and in a file inside the mod.
+  2. Give it its own name. Do not present it as the official Death
+     Screen or as an official update of it.
+  3. Make real changes. Death Screen with only a new name, a repacked
+     zip or different default settings is a reupload, not a
+     derivative mod.
+  4. Keep it free to download.
+  5. Include this LICENSE file in it. The parts of your mod that come
+     from Death Screen stay under these terms, so your derivative mod
+     may only be shared where these terms allow.
+
+
+YOU MAY NOT, without written permission from the author:
+
+  1. Reupload, mirror or redistribute the mod or a derivative mod, in
+     whole or in part, modified or unmodified, on any other website,
+     mod site, file host, Discord server, or other service, except as
+     allowed above.
+  2. Sell the mod or a derivative mod, or put either behind a
+     paywall, ad gate or link shortener.
+  3. Claim the mod, or any part of it, as your own work.
+
+To ask for permission, contact: vladmaksimenko.mods@gmail.com
+
+
+CONTRIBUTIONS
+
+By submitting a pull request or other contribution, you agree that
+the author may include and distribute it under these terms or any
+later terms the author chooses for the mod.
+
+
+NO WARRANTY
+
+THE MOD IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES
+OR OTHER LIABILITY ARISING FROM, OUT OF OR IN CONNECTION WITH THE MOD
+OR ITS USE.
